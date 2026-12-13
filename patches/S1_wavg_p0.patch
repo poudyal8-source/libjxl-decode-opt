@@ -1,0 +1,111 @@
+diff --git a/lib/jxl/modular/encoding/context_predict.h b/lib/jxl/modular/encoding/context_predict.h
+index 992e354..f069c80 100644
+--- a/lib/jxl/modular/encoding/context_predict.h
++++ b/lib/jxl/modular/encoding/context_predict.h
+@@ -76,7 +76,7 @@ struct State {
+   // Allows to approximate division by a number from 1 to 64.
+   //  for (int i = 0; i < 64; i++) divlookup[i] = (1 << 24) / (i + 1);
+ 
+-  const uint32_t divlookup[64] = {
++  static constexpr uint32_t divlookup[64] = {
+       16777216, 8388608, 5592405, 4194304, 3355443, 2796202, 2396745, 2097152,
+       1864135,  1677721, 1525201, 1398101, 1290555, 1198372, 1118481, 1048576,
+       986895,   932067,  883011,  838860,  798915,  762600,  729444,  699050,
+@@ -85,11 +85,28 @@ struct State {
+       409200,   399457,  390167,  381300,  372827,  364722,  356962,  349525,
+       342392,   335544,  328965,  322638,  316551,  310689,  305040,  299593,
+       294337,   289262,  284359,  279620,  275036,  270600,  266305,  262144};
++  // Compact table for WeightedAverage: Lean renormSum_bounds proves the
++  // renormalized sum W' is in [13,31] (weights are ErrorWeights >=4, sum>=16),
++  // so divlookup[W'-1] only ever touches entries 12..30.
++  static constexpr uint32_t divlookup19[19] = {1290555, 1198372, 1118481, 1048576, 986895, 932067, 883011, 838860,
++       798915, 762600, 729444, 699050, 671088, 645277, 621378, 599186, 578524,
++       559240, 541200};
+ 
+   constexpr static pixel_type_w AddBits(pixel_type_w x) {
+     return static_cast<uint64_t>(x) << kPredExtraBits;
+   }
+ 
++  // Precomputed ErrorWeight values for small error sums, one row per
++  // predictor: err_weight_fast[i][x] == ErrorWeight(x, header.w[i]) for
++  // x < kErrWeightFastSize. Built once in the constructor from the same
++  // formula (and the same header values) used by the general path, so the
++  // fast lookup is identical to ErrorWeight; larger sums fall back to
++  // ErrorWeight directly. The header is treated as immutable for the
++  // lifetime of a State (it is fully parsed / set before construction at
++  // every call site).
++  static constexpr size_t kErrWeightFastSize = 256;
++  uint32_t err_weight_fast[kNumPredictors][kErrWeightFastSize];
++
+   State(const Header &header, size_t xsize, size_t ysize) : header(header) {
+     // Extra margin to avoid out-of-bounds writes.
+     // All have space for two rows of data.
+@@ -97,6 +114,12 @@ struct State {
+       pred_error.resize((xsize + 2) * 2);
+     }
+     error.resize((xsize + 2) * 2);
++    for (size_t i = 0; i < kNumPredictors; i++) {
++      for (size_t x = 0; x < kErrWeightFastSize; x++) {
++        err_weight_fast[i][x] =
++            ErrorWeight(static_cast<uint64_t>(x), header.w[i]);
++      }
++    }
+   }
+ 
+   // Approximates 4+(maxweight<<24)/(x+1), avoiding division
+@@ -111,23 +134,25 @@ struct State {
+   JXL_INLINE pixel_type_w
+   WeightedAverage(const pixel_type_w *JXL_RESTRICT p,
+                   std::array<uint32_t, kNumPredictors> w) const {
+-    uint32_t weight_sum = 0;
+-    for (size_t i = 0; i < kNumPredictors; i++) {
+-      weight_sum += w[i];
+-    }
++    uint32_t weight_sum = w[0] + w[1] + w[2] + w[3];
+     JXL_DASSERT(weight_sum > 15);
+-    uint32_t log_weight = FloorLog2Nonzero(weight_sum);  // at least 4.
+-    weight_sum = 0;
+-    for (size_t i = 0; i < kNumPredictors; i++) {
+-      w[i] >>= log_weight - 4;
+-      weight_sum += w[i];
+-    }
+-    // for rounding.
+-    pixel_type_w sum = (weight_sum >> 1) - 1;
+-    for (size_t i = 0; i < kNumPredictors; i++) {
+-      sum += p[i] * w[i];
+-    }
+-    return (sum * divlookup[weight_sum - 1]) >> 24;
++    // weight_sum < 2^30 (Lean weight_sum_ge_16 + weight_sum_lt_2_30: each
++    // weight is an ErrorWeight >= 4 and <= 4+15*2^24), so the explicit
++    // uint32_t FloorLog2 (31-__builtin_clz) is exact, never wraps uint32_t.
++    const uint32_t shift =
++        static_cast<uint32_t>(FloorLog2Nonzero<uint32_t>(weight_sum)) - 4;
++    uint32_t w0 = w[0] >> shift;
++    uint32_t w1 = w[1] >> shift;
++    uint32_t w2 = w[2] >> shift;
++    uint32_t w3 = w[3] >> shift;
++    // Lean renormSum_bounds: 13 <= wsum <= 31 unconditionally given sum>=16.
++    uint32_t wsum = w0 + w1 + w2 + w3;
++    pixel_type_w sum = static_cast<pixel_type_w>(wsum >> 1) - 1;
++    sum += p[0] * static_cast<pixel_type_w>(w0);
++    sum += p[1] * static_cast<pixel_type_w>(w1);
++    sum += p[2] * static_cast<pixel_type_w>(w2);
++    sum += p[3] * static_cast<pixel_type_w>(w3);
++    return (sum * divlookup19[wsum - 13]) >> 24;
+   }
+ 
+   template <bool compute_properties>
+@@ -147,7 +172,12 @@ struct State {
+       // pred_errors[pos_NW] also contains the error of pixel WW.
+       weights[i] = pred_errors[i][pos_N] + pred_errors[i][pos_NE] +
+                    pred_errors[i][pos_NW];
+-      weights[i] = ErrorWeight(weights[i], header.w[i]);
++      // Identical to ErrorWeight(weights[i], header.w[i]): the table holds
++      // exactly ErrorWeight(x, header.w[i]) for x < kErrWeightFastSize.
++      weights[i] =
++          weights[i] < kErrWeightFastSize
++              ? err_weight_fast[i][weights[i]]
++              : ErrorWeight(weights[i], header.w[i]);
+     }
+ 
+     N = AddBits(N);

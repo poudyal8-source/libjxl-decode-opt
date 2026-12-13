@@ -1,0 +1,92 @@
+[
+  {
+    "mode": "lossless",
+    "effort": 1,
+    "size_kb": 7416.3,
+    "sha_ok": true,
+    "base_s": 0.11312366602942348,
+    "patch_s": 0.11693841696251184,
+    "gain_rel": -0.03372195285906086
+  },
+  {
+    "mode": "lossless",
+    "effort": 3,
+    "size_kb": 7033.6,
+    "sha_ok": true,
+    "base_s": 0.3235452079679817,
+    "patch_s": 0.28355704189743847,
+    "gain_rel": 0.12359375161724075
+  },
+  {
+    "mode": "lossless",
+    "effort": 5,
+    "size_kb": 6900.3,
+    "sha_ok": true,
+    "base_s": 0.42823487508576363,
+    "patch_s": 0.41403408301994205,
+    "gain_rel": 0.033161222712133294
+  },
+  {
+    "mode": "lossless",
+    "effort": 7,
+    "size_kb": 6760.7,
+    "sha_ok": true,
+    "base_s": 0.6360646249959245,
+    "patch_s": 0.6186066250083968,
+    "gain_rel": 0.027446896591112244
+  },
+  {
+    "mode": "lossless",
+    "effort": 9,
+    "size_kb": 6747.9,
+    "sha_ok": true,
+    "base_s": 0.7076892500044778,
+    "patch_s": 0.6895255419658497,
+    "gain_rel": 0.025666220079665153
+  },
+  {
+    "mode": "lossy",
+    "effort": 1,
+    "size_kb": 453.3,
+    "sha_ok": true,
+    "base_s": 0.08062187500763685,
+    "patch_s": 0.07576341601088643,
+    "gain_rel": 0.06026229229089748
+  },
+  {
+    "mode": "lossy",
+    "effort": 3,
+    "size_kb": 337.0,
+    "sha_ok": true,
+    "base_s": 0.07994316704571247,
+    "patch_s": 0.0734595829853788,
+    "gain_rel": 0.08110241687855921
+  },
+  {
+    "mode": "lossy",
+    "effort": 5,
+    "size_kb": 434.0,
+    "sha_ok": true,
+    "base_s": 0.10052241699304432,
+    "patch_s": 0.08995883306488395,
+    "gain_rel": 0.10508684773159921
+  },
+  {
+    "mode": "lossy",
+    "effort": 7,
+    "size_kb": 442.0,
+    "sha_ok": true,
+    "base_s": 0.09531987505033612,
+    "patch_s": 0.08472649997565895,
+    "gain_rel": 0.1111350079832046
+  },
+  {
+    "mode": "lossy",
+    "effort": 9,
+    "size_kb": 691.2,
+    "sha_ok": true,
+    "base_s": 0.09978054196108133,
+    "patch_s": 0.08996995899360627,
+    "gain_rel": 0.09832160433946734
+  }
+]
