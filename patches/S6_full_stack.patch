@@ -1,0 +1,1656 @@
+diff --git a/lib/jxl/ac_context.h b/lib/jxl/ac_context.h
+index 0f98e01..f48729d 100644
+--- a/lib/jxl/ac_context.h
++++ b/lib/jxl/ac_context.h
+@@ -7,6 +7,7 @@
+ #define LIB_JXL_AC_CONTEXT_H_
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstddef>
+ #include <cstdint>
+ #include <vector>
+@@ -26,14 +27,14 @@ constexpr uint32_t kDCTOrderContextStart = 0;
+ // 10, inclusive.
+ constexpr uint32_t kNonZeroBuckets = 37;
+ 
+-static const uint16_t kCoeffFreqContext[64] = {
++static constexpr uint16_t kCoeffFreqContext[64] = {
+     0xBAD, 0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14,
+     15,    15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22,
+     23,    23, 23, 23, 24, 24, 24, 24, 25, 25, 25, 25, 26, 26, 26, 26,
+     27,    27, 27, 27, 28, 28, 28, 28, 29, 29, 29, 29, 30, 30, 30, 30,
+ };
+ 
+-static const uint16_t kCoeffNumNonzeroContext[64] = {
++static constexpr uint16_t kCoeffNumNonzeroContext[64] = {
+     0xBAD, 0,   31,  62,  62,  93,  93,  93,  93,  123, 123, 123, 123,
+     152,   152, 152, 152, 152, 152, 152, 152, 180, 180, 180, 180, 180,
+     180,   180, 180, 180, 180, 180, 180, 206, 206, 206, 206, 206, 206,
+@@ -41,6 +42,45 @@ static const uint16_t kCoeffNumNonzeroContext[64] = {
+     206,   206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206,
+ };
+ 
++// Precomputed 2D table: kZDC2D[nz][k] ==
++// (kCoeffNumNonzeroContext[nz] + kCoeffFreqContext[k]) * 2 for all nz, k.
++// For 8x8 blocks (covered_blocks == 1, log2_covered_blocks == 0),
++// ZeroDensityContext reduces to kZDC2D[nz][k] + prev < kZeroDensityContextLimit.
++// For larger blocks the same identity holds after scaling nz and k by
++// >> log2_covered_blocks (see ScaledNumNonzeros below).
++// Valid entries (nz >= 1, k >= 1) are at most 472; row/col 0 hold 0xBAD
++// sentinels (up to 11956, still within uint16_t) and are never indexed.
++constexpr std::array<std::array<uint16_t, 64>, 64> MakeZeroDensityContext2D() {
++  std::array<std::array<uint16_t, 64>, 64> table{};
++  for (size_t nz = 0; nz < 64; ++nz) {
++    for (size_t k = 0; k < 64; ++k) {
++      table[nz][k] = static_cast<uint16_t>(
++          (kCoeffNumNonzeroContext[nz] + kCoeffFreqContext[k]) * 2);
++    }
++  }
++  return table;
++}
++static constexpr auto kZDC2D = MakeZeroDensityContext2D();
++
++// Ceil(nzeros / covered_blocks) in size_t arithmetic. Whenever
++// nzeros <= 63 * covered_blocks (checked by callers), the result is in
++// [0, 63] and so is a valid row index into kZDC2D; for nzeros == 0 it is 0.
++static JXL_INLINE size_t ScaledNumNonzeros(size_t nzeros,
++                                           size_t covered_blocks,
++                                           size_t log2_covered_blocks) {
++  return (nzeros + covered_blocks - 1) >> log2_covered_blocks;
++}
++
++// Row of kZDC2D for the scaled nonzero count: with this row, the context
++// for coefficient k is row[k >> log2_covered_blocks] + prev, identical to
++// ZeroDensityContext(nzeros, k, covered_blocks, log2_covered_blocks, prev).
++static JXL_INLINE const uint16_t* ZeroDensityContextRow(
++    size_t nzeros, size_t covered_blocks, size_t log2_covered_blocks) {
++  return kZDC2D[ScaledNumNonzeros(nzeros, covered_blocks,
++                                  log2_covered_blocks)]
++      .data();
++}
++
+ // Supremum of ZeroDensityContext(x, y) + 1, when x + y < 64.
+ constexpr int kZeroDensityContextCount = 458;
+ // Supremum of ZeroDensityContext(x, y) + 1.
+@@ -66,7 +106,8 @@ static JXL_INLINE size_t ZeroDensityContext(size_t nonzeros_left, size_t k,
+                                             size_t prev) {
+   JXL_DASSERT((static_cast<size_t>(1) << log2_covered_blocks) ==
+               covered_blocks);
+-  nonzeros_left = (nonzeros_left + covered_blocks - 1) >> log2_covered_blocks;
++  nonzeros_left = ScaledNumNonzeros(nonzeros_left, covered_blocks,
++                                    log2_covered_blocks);
+   k >>= log2_covered_blocks;
+   JXL_DASSERT(k > 0);
+   JXL_DASSERT(k < 64);
+diff --git a/lib/jxl/ans_common.h b/lib/jxl/ans_common.h
+index 6a10956..dee411a 100644
+--- a/lib/jxl/ans_common.h
++++ b/lib/jxl/ans_common.h
+@@ -76,6 +76,12 @@ struct AliasTable {
+     size_t freq;
+   };
+ 
++  struct Symbol32 {
++    uint32_t value;
++    uint32_t offset;
++    uint32_t freq;
++  };
++
+ // Working set size matters here (~64 tables x 256 entries).
+ // offsets0 is always zero (beginning of [0] side among the same symbol).
+ // offsets1 is an offset of (pos >= cutoff) side decremented by cutoff.
+@@ -143,11 +149,67 @@ struct AliasTable {
+     return s;
+   }
+ 
++  // 32-bit variant of Lookup for ANS decoding, where `value` is
++  // `state & (ANS_TAB_SIZE - 1)` (< 4096) and the caller keeps the ANS
++  // state in uint32_t. All extracts and indices stay in uint32_t, so the
++  // state update `freq * (state >> ANS_LOG_TAB_SIZE) + offset` is a
++  // 32-bit multiply-add with no 64-bit widening. Bit-identical to Lookup
++  // at ANS inputs: cutoff/right_value are uint8_t, freq0/offsets1/
++  // freq1_xor_freq0 are uint16_t, i < ANS_MAX_ALPHABET_SIZE and
++  // pos < ANS_TAB_SIZE, so every field (and offset sum) fits in uint32_t.
++  // The size_t Lookup above is unchanged for all other callers.
++  static JXL_INLINE Symbol32 Lookup32(const Entry* JXL_RESTRICT table,
++                                      uint32_t value, uint32_t log_entry_size,
++                                      uint32_t entry_size_minus_1) {
++    const uint32_t i = value >> log_entry_size;
++    const uint32_t pos = value & entry_size_minus_1;
++
++#if JXL_BYTE_ORDER_LITTLE
++    uint64_t entry;
++    static_assert(sizeof(table[i]) == sizeof(entry),
++                  "ANS table entries must match the lookup word size");
++    memcpy(&entry, &table[i], sizeof(entry));
++    const uint32_t cutoff = static_cast<uint32_t>(entry & 0xFF);
++    const uint32_t right_value =
++        static_cast<uint32_t>((entry >> 8) & 0xFF);
++    const uint32_t freq0 = static_cast<uint32_t>((entry >> 16) & 0xFFFF);
++#else
++    const uint32_t cutoff = table[i].cutoff;
++    const uint32_t right_value = table[i].right_value;
++    const uint32_t freq0 = table[i].freq0;
++#endif
++
++    const bool greater = pos >= cutoff;
++
++#if JXL_BYTE_ORDER_LITTLE
++    const uint64_t conditional = greater ? entry : 0;  // = CMOV
++    const uint32_t offsets1_or_0 =
++        static_cast<uint32_t>((conditional >> 32) & 0xFFFF);
++    const uint32_t freq1_xor_freq0_or_0 =
++        static_cast<uint32_t>(conditional >> 48);
++#else
++    const uint32_t offsets1_or_0 = greater ? table[i].offsets1 : 0;
++    const uint32_t freq1_xor_freq0_or_0 =
++        greater ? table[i].freq1_xor_freq0 : 0;
++#endif
++
++    Symbol32 s;
++    s.value = greater ? right_value : i;
++    s.offset = offsets1_or_0 + pos;
++    s.freq = freq0 ^ freq1_xor_freq0_or_0;
++    return s;
++  }
++
+   static HWY_INLINE void Prefetch(const Entry* JXL_RESTRICT table, size_t value,
+                                   size_t log_entry_size) {
+     const size_t i = value >> log_entry_size;
+     hwy::Prefetch(table + i);
+   }
++
++  static HWY_INLINE void Prefetch32(const Entry* JXL_RESTRICT table,
++                                    uint32_t value, uint32_t log_entry_size) {
++    hwy::Prefetch(table + (value >> log_entry_size));
++  }
+ };
+ 
+ // Computes an alias table for a given distribution.
+diff --git a/lib/jxl/dec_ans.cc b/lib/jxl/dec_ans.cc
+index af5a52a..fe85f25 100644
+--- a/lib/jxl/dec_ans.cc
++++ b/lib/jxl/dec_ans.cc
+@@ -406,6 +406,36 @@ ANSSymbolReader::ANSSymbolReader(const ANSCode* code,
+   } else {
+     state_ = (ANS_SIGNATURE << 16u);
+   }
++  // J06b: scan every histogram's HybridUintConfig once at Create() time.
++  // code->uint_config holds exactly one entry per histogram
++  // (DecodeHistograms resizes it to num_histograms before
++  // DecodeUintConfigs), so this loops over all num_histograms configs;
++  // a single mismatch keeps the per-context configs[ctx] path.
++  num_configs_ = code->uint_config.size();
++  has_uniform_config_ = num_configs_ > 0;
++  if (has_uniform_config_) {
++    uniform_config_ = code->uint_config[0];
++  }
++  for (const auto& cfg : code->uint_config) {
++    if (has_uniform_config_ && cfg != uniform_config_) {
++      has_uniform_config_ = false;
++    }
++  }
++  if (has_uniform_config_) {
++    uniform_kind_ = kUniformGeneric;
++    if (uniform_config_.lsb_in_token == 0) {
++      uniform_kind_ = kUniformLsb0;
++      if (uniform_config_.split_exponent == 4 &&
++          uniform_config_.split_token == 16 &&
++          uniform_config_.msb_in_token == 2) {
++        uniform_kind_ = kUniform420;
++      } else if (uniform_config_.split_exponent == 4 &&
++                 uniform_config_.split_token == 16 &&
++                 uniform_config_.msb_in_token == 1) {
++        uniform_kind_ = kUniform410;
++      }
++    }
++  }
+   if (!code->lz77.enabled) return;
+   lz77_window_ = lz77_window_storage_.address<uint32_t>();
+   lz77_ctx_ = code->lz77.nonserialized_distance_context;
+diff --git a/lib/jxl/dec_ans.h b/lib/jxl/dec_ans.h
+index ed1c810..2f0e280 100644
+--- a/lib/jxl/dec_ans.h
++++ b/lib/jxl/dec_ans.h
+@@ -91,6 +91,20 @@ struct HybridUintConfig {
+ 
+   JXL_INLINE uint32_t LsbMask() const { return (1 << lsb_in_token) - 1; }
+ 
++  // Exact field-wise equality. Used by the J06b uniform-config scan in the
++  // ANSSymbolReader constructor: the uniform fast path may only replace
++  // configs[ctx] when EVERY histogram's config is exactly equal to the
++  // stored one.
++  JXL_INLINE bool operator==(const HybridUintConfig& other) const {
++    return split_exponent == other.split_exponent &&
++           split_token == other.split_token &&
++           msb_in_token == other.msb_in_token &&
++           lsb_in_token == other.lsb_in_token;
++  }
++  JXL_INLINE bool operator!=(const HybridUintConfig& other) const {
++    return !(*this == other);
++  }
++
+   explicit HybridUintConfig(uint32_t split_exponent = 4,
+                             uint32_t msb_in_token = 2,
+                             uint32_t lsb_in_token = 0)
+@@ -173,8 +187,12 @@ class ANSSymbolReader {
+ 
+     const AliasTable::Entry* table =
+         &alias_tables_[histo_idx << log_alpha_size_];
+-    const AliasTable::Symbol symbol =
+-        AliasTable::Lookup(table, res, log_entry_size_, entry_size_minus_1_);
++    const AliasTable::Symbol32 symbol =
++        AliasTable::Lookup32(table, res, log_entry_size_, entry_size_minus_1_);
++    // 32-bit multiply-add, equal mod 2^32 to the old size_t update:
++    // state >> 12 < 2^20, freq <= ANS_TAB_SIZE (4096), offset <
++    // ANS_TAB_SIZE, so the old result is at most
++    // (2^20 - 1) * 4096 + 4095 == 2^32 - 1 (see J07 Lean proof).
+     state_ = symbol.freq * (state_ >> ANS_LOG_TAB_SIZE) + symbol.offset;
+ 
+ #if JXL_TRUE
+@@ -191,7 +209,7 @@ class ANSSymbolReader {
+     }
+ #endif
+     const uint32_t next_res = state_ & (ANS_TAB_SIZE - 1u);
+-    AliasTable::Prefetch(table, next_res, log_entry_size_);
++    AliasTable::Prefetch32(table, next_res, log_entry_size_);
+ 
+     return symbol.value;
+   }
+@@ -222,6 +240,32 @@ class ANSSymbolReader {
+   bool CheckANSFinalState() const { return state_ == (ANS_SIGNATURE << 16u); }
+ #endif
+ 
++  // Shared hybrid-uint arithmetic (identical formulas to the original
++  // ReadHybridUintConfig; verified bit-identical via frozen SHA gates).
++  static JXL_INLINE uint32_t HybridNbits(const HybridUintConfig& config,
++                                        size_t token) {
++    uint32_t nbits = config.split_exponent -
++                     (config.msb_in_token + config.lsb_in_token) +
++                     static_cast<uint32_t>((token - config.split_token) >>
++                                           (config.msb_in_token +
++                                            config.lsb_in_token));
++    return nbits & 31u;
++  }
++
++  static JXL_INLINE uint32_t HybridValue(const HybridUintConfig& config,
++                                         size_t token, uint32_t nbits,
++                                         size_t bits) {
++    const uint32_t low = token & ((1 << config.lsb_in_token) - 1);
++    token >>= config.lsb_in_token;
++    size_t ret = (((((1 << config.msb_in_token) |
++                      (token & ((1 << config.msb_in_token) - 1)))
++                     << nbits) |
++                    bits)
++                   << config.lsb_in_token) |
++                 low;
++    return static_cast<uint32_t>(ret);
++  }
++
+   template <typename BitReader>
+   static JXL_INLINE uint32_t ReadHybridUintConfig(
+       const HybridUintConfig& config, size_t token, BitReader* br) {
+@@ -256,6 +300,164 @@ class ANSSymbolReader {
+     return static_cast<uint32_t>(ret);
+   }
+ 
++  bool UsePrefixCode() const { return use_prefix_code_; }
++
++  // J06b: classification of the per-histogram HybridUintConfigs, computed
++  // once in the constructor by scanning code->uint_config (one entry per
++  // histogram; its size is num_histograms, set in DecodeHistograms).
++  // kUniformNone means some entry differs, so ReadHybridUintANSLocal must
++  // fall back to configs[ctx]; every other kind means all entries equal
++  // uniform_config_ exactly (HybridUintConfig::operator== above) and the
++  // stored copy in ANSLocalState may be used instead of that load.
++  enum UniformConfigKind : uint32_t {
++    kUniformNone = 0,
++    kUniformGeneric = 1,  // all equal, lsb_in_token != 0
++    kUniformLsb0 = 2,     // all equal, lsb_in_token == 0 (not 420/410)
++    kUniform420 = 3,      // all equal to (split=4, msb=2, lsb=0)
++    kUniform410 = 4,      // all equal to (split=4, msb=1, lsb=0)
++  };
++  bool HasUniformHybridUintConfig() const { return has_uniform_config_; }
++  uint32_t UniformHybridUintConfigKind() const { return uniform_kind_; }
++  const HybridUintConfig& UniformHybridUintConfig() const {
++    return uniform_config_;
++  }
++  size_t NumUintConfigs() const { return num_configs_; }
++
++  // Snapshot of hot ANS decoder fields so inner loops keep `state_` and
++  // loop-invariant table pointers in CPU registers across pixels/AC coeffs
++  // without store-to-load aliasing stalls against pixel/block writes.
++  struct ANSLocalState {
++    uint32_t state;
++    const AliasTable::Entry* JXL_RESTRICT alias_tables;
++    const HybridUintConfig* JXL_RESTRICT configs;
++    uint32_t log_alpha_size;
++    uint32_t log_entry_size;
++    uint32_t entry_size_minus_1;
++    // J06b: the single shared HybridUintConfig, present iff
++    // has_uniform_config (equivalently uniform_kind != kUniformNone), as
++    // verified once over every histogram in the constructor. Hot loops
++    // decode from this copy instead of a dependent configs[ctx] load.
++    HybridUintConfig uniform_config;
++    uint32_t uniform_kind;  // UniformConfigKind
++    bool has_uniform_config;
++  };
++  JXL_INLINE ANSLocalState SaveANSLocalState() const {
++    JXL_DASSERT(!use_prefix_code_ && lz77_window_ == nullptr);
++    return ANSLocalState{state_,
++                         alias_tables_,
++                         configs,
++                         static_cast<uint32_t>(log_alpha_size_),
++                         static_cast<uint32_t>(log_entry_size_),
++                         static_cast<uint32_t>(entry_size_minus_1_),
++                         uniform_config_,
++                         uniform_kind_,
++                         has_uniform_config_};
++  }
++  JXL_INLINE void RestoreANSLocalState(const ANSLocalState& a) {
++    state_ = a.state;
++  }
++
++  // ANS+hybrid read operating entirely on local-register BitReader & ANS state.
++  // Caller must ensure !use_prefix_code_ and uses_lz77 == false.
++  // Prefetch defaults to off: the hot modular callers (encoding.cc) change
++  // ctx -- hence table -- on (almost) every iteration, so prefetching the
++  // next entry of the *current* table usually targets a table that will
++  // not be read next (`<false>` there). The VarDCT AC caller
++  // (dec_group.cc) instantiates `<true>`: its loop is ctx-stable enough
++  // that prefetching the next same-table entry pays off, and `<false>`
++  // there regressed M5a. Split prefetch is therefore per call site.
++  template <bool kPrefetch = false>
++  static JXL_INLINE size_t ReadHybridUintANSLocal(
++      size_t ctx, BitReader* JXL_RESTRICT br,
++      BitReader::LocalState* JXL_RESTRICT s,
++      ANSLocalState* JXL_RESTRICT a) {
++    br->RefillLocal(*s);
++    uint32_t st = a->state;
++    const uint32_t res = st & (ANS_TAB_SIZE - 1u);
++    const AliasTable::Entry* table = &a->alias_tables[ctx << a->log_alpha_size];
++    const AliasTable::Symbol32 symbol = AliasTable::Lookup32(
++        table, res, a->log_entry_size, a->entry_size_minus_1);
++    // 32-bit multiply-add, equal mod 2^32 to the old size_t update
++    // (st >> 12 < 2^20, freq <= 4096, offset < 4096 => old result
++    // <= (2^20 - 1) * 4096 + 4095 == 2^32 - 1).
++    st = symbol.freq * (st >> ANS_LOG_TAB_SIZE) + symbol.offset;
++    // Branchless normalize, identical to
++    // `st < 2^16 ? (st << 16) | refill16 : st` consuming `shift` bits:
++    // shift is 16 iff refill is needed, else 0; then `0u - (shift >> 4)`
++    // is 0xFFFFFFFF (keep refill) resp. 0 (mask refill out), and
++    // `st << shift` already has its low 16 bits clear when shifting.
++    const uint32_t shift = (st < (1u << 16u)) ? 16u : 0u;
++    st = (st << shift) |
++         ((static_cast<uint32_t>(s->buf) & 0xFFFFu) & (0u - (shift >> 4)));
++    a->state = st;
++    JXL_DASSERT(s->bits_in_buf >= shift);
++    s->buf >>= shift;
++    s->bits_in_buf -= shift;
++    if (kPrefetch) {
++      const uint32_t next_res = st & (ANS_TAB_SIZE - 1u);
++      AliasTable::Prefetch32(table, next_res, a->log_entry_size);
++    }
++    const uint32_t token = symbol.value;
++    // J06b: when every histogram shares one HybridUintConfig (verified
++    // once in the constructor over all code->uint_config entries), decode
++    // from the copy in ANSLocalState instead of loading a->configs[ctx]
++    // (a dependent load indexed by ctx) on every symbol. The (4,2,0) and
++    // (4,1,0) branches are exactly HybridNbits/HybridValue with the
++    // constants folded (split_token=16, split_exponent-(msb+lsb)=2/3,
++    // msb+lsb=2/1, 1<<msb=4/2, msb mask=3/1, lsb=0 so the low mask,
++    // token>>0, <<0 and |low all vanish); the kUniformLsb0 branch is
++    // HybridValue with lsb_in_token==0 folded the same way. nbits is
++    // still masked with 31u (inside HybridNbits / explicitly below), so
++    // malformed tokens cannot cause oversized shifts. Any other uniform
++    // config takes the generic bodies below on the stored copy;
++    // non-uniform readers keep the per-context configs[ctx] path. The
++    // uint32_t result is identical on every path.
++    if (a->uniform_kind == kUniform420) {
++      if (token < 16) return token;
++      const uint32_t nbits =
++          (2u + static_cast<uint32_t>((token - 16) >> 2)) & 31u;
++      JXL_DASSERT(s->bits_in_buf >= nbits);
++      const size_t bits = s->buf & ((1ULL << nbits) - 1);
++      s->buf >>= nbits;
++      s->bits_in_buf -= nbits;
++      return static_cast<uint32_t>((((4u | (token & 3u)) << nbits) | bits));
++    }
++    if (a->uniform_kind == kUniform410) {
++      if (token < 16) return token;
++      const uint32_t nbits =
++          (3u + static_cast<uint32_t>((token - 16) >> 1)) & 31u;
++      JXL_DASSERT(s->bits_in_buf >= nbits);
++      const size_t bits = s->buf & ((1ULL << nbits) - 1);
++      s->buf >>= nbits;
++      s->bits_in_buf -= nbits;
++      return static_cast<uint32_t>((((2u | (token & 1u)) << nbits) | bits));
++    }
++    if (a->uniform_kind == kUniformLsb0) {
++      const HybridUintConfig& config = a->uniform_config;
++      if (token < config.split_token) return token;
++      const uint32_t nbits = HybridNbits(config, token);
++      JXL_DASSERT(s->bits_in_buf >= nbits);
++      const size_t bits = s->buf & ((1ULL << nbits) - 1);
++      s->buf >>= nbits;
++      s->bits_in_buf -= nbits;
++      const size_t ret =
++          ((((1 << config.msb_in_token) |
++             (token & ((1 << config.msb_in_token) - 1)))
++            << nbits) |
++           bits);
++      return static_cast<uint32_t>(ret);
++    }
++    const HybridUintConfig& config =
++        a->has_uniform_config ? a->uniform_config : a->configs[ctx];
++    if (token < config.split_token) return token;
++    const uint32_t nbits = HybridNbits(config, token);
++    JXL_DASSERT(s->bits_in_buf >= nbits);
++    const size_t bits = s->buf & ((1ULL << nbits) - 1);
++    s->buf >>= nbits;
++    s->bits_in_buf -= nbits;
++    return HybridValue(config, token, nbits, bits);
++  }
++
+   // Takes a *clustered* idx. Can only use if HuffRleOnly() is true.
+   JXL_INLINE void ReadHybridUintClusteredHuffRleOnly(size_t ctx,
+                                                      BitReader* JXL_RESTRICT br,
+@@ -472,6 +674,14 @@ class ANSSymbolReader {
+   bool use_prefix_code_;
+   uint32_t state_ = ANS_SIGNATURE << 16u;
+   const HybridUintConfig* JXL_RESTRICT configs;
++  // J06b: computed once in the constructor from code->uint_config, whose
++  // size is num_histograms (DecodeHistograms resizes it before decoding
++  // the histograms). has_uniform_config_ holds iff num_configs_ > 0 and
++  // every entry equals uniform_config_ (all fields, via operator==).
++  size_t num_configs_ = 0;
++  HybridUintConfig uniform_config_{};
++  uint32_t uniform_kind_ = kUniformNone;
++  bool has_uniform_config_ = false;
+   uint32_t log_alpha_size_{};
+   uint32_t log_entry_size_{};
+   uint32_t entry_size_minus_1_{};
+diff --git a/lib/jxl/dec_bit_reader.h b/lib/jxl/dec_bit_reader.h
+index 25b2d16..19776b2 100644
+--- a/lib/jxl/dec_bit_reader.h
++++ b/lib/jxl/dec_bit_reader.h
+@@ -262,6 +262,36 @@ class BitReader {
+     return true;
+   }
+ 
++  // Snapshot of the hot BitReader registers, for loops that keep br state in
++  // locals across iterations (write back via RestoreLocalState at loop exit).
++  struct LocalState {
++    uint64_t buf;
++    size_t bits_in_buf;
++    const uint8_t* next_byte;
++  };
++  JXL_INLINE LocalState SaveLocalState() const {
++    return LocalState{buf_, bits_in_buf_, next_byte_};
++  }
++  JXL_INLINE void RestoreLocalState(const LocalState& s) {
++    buf_ = s.buf;
++    bits_in_buf_ = s.bits_in_buf;
++    next_byte_ = s.next_byte;
++  }
++  // Refill() operating on a LocalState; the slow path syncs through the
++  // members so BoundsCheckedRefill()/overread_bytes_ semantics are unchanged.
++  JXL_INLINE void RefillLocal(LocalState& s) {
++    if (JXL_UNLIKELY(s.next_byte > end_minus_8_)) {
++      RestoreLocalState(s);
++      BoundsCheckedRefill();
++      s = SaveLocalState();
++    } else {
++      s.buf |= LoadLE64(s.next_byte) << s.bits_in_buf;
++      s.next_byte += (63 - s.bits_in_buf) >> 3;
++      s.bits_in_buf |= 56;
++      JXL_DASSERT(56 <= s.bits_in_buf && s.bits_in_buf < 64);
++    }
++  }
++
+  private:
+   // Separate function avoids inlining this relatively cold code into callers.
+   JXL_NOINLINE void BoundsCheckedRefill();
+diff --git a/lib/jxl/dec_group.cc b/lib/jxl/dec_group.cc
+index 7894590..eccb460 100644
+--- a/lib/jxl/dec_group.cc
++++ b/lib/jxl/dec_group.cc
+@@ -500,36 +500,181 @@ Status DecodeACVarBlock(size_t ctx_offset, size_t log2_covered_blocks,
+                        " 8x8 blocks",
+                        nzeros, covered_blocks);
+   }
+-  for (size_t y = 0; y < acs.covered_blocks_y(); y++) {
+-    for (size_t x = 0; x < acs.covered_blocks_x(); x++) {
+-      row_nzeros[bx + x + y * nzeros_stride] =
+-          (nzeros + covered_blocks - 1) >> log2_covered_blocks;
++  if (log2_covered_blocks == 0) {
++    // 8x8 block: covered_blocks_x() == covered_blocks_y() == 1 and the
++    // scaled count is nzeros itself, so the loop below is a single store.
++    row_nzeros[bx] = nzeros;
++  } else {
++    for (size_t y = 0; y < acs.covered_blocks_y(); y++) {
++      for (size_t x = 0; x < acs.covered_blocks_x(); x++) {
++        row_nzeros[bx + x + y * nzeros_stride] =
++            (nzeros + covered_blocks - 1) >> log2_covered_blocks;
++      }
+     }
+   }
+-
++  if (nzeros == 0) return true;
+   const size_t histo_offset =
+       ctx_offset + block_ctx_map.ZeroDensityContextsOffset(block_ctx);
++  const uint8_t* cmap = context_map.data() + histo_offset;
+ 
+   size_t prev = (nzeros > size / 16 ? 0 : 1);
+-  for (size_t k = covered_blocks; k < size && nzeros != 0; ++k) {
+-    const size_t ctx =
+-        histo_offset + ZeroDensityContext(nzeros, k, covered_blocks,
+-                                          log2_covered_blocks, prev);
+-    const size_t u_coeff =
+-        decoder->ReadHybridUintInlined<uses_lz77>(ctx, br, context_map);
+-    // Hand-rolled version of UnpackSigned, shifting before the conversion to
+-    // signed integer to avoid undefined behavior of shifting negative numbers.
+-    const size_t magnitude = u_coeff >> 1;
+-    const size_t neg_sign = (~u_coeff) & 1;
+-    const ptrdiff_t coeff =
+-        static_cast<ptrdiff_t>((magnitude ^ (neg_sign - 1)) << shift);
+-    if (ac_type == ACType::k16) {
+-      block.ptr16[order[k]] += coeff;
++  if (!uses_lz77 && !decoder->UsePrefixCode()) {
++    BitReader::LocalState br_local = br->SaveLocalState();
++    ANSSymbolReader::ANSLocalState ans_local = decoder->SaveANSLocalState();
++    if (log2_covered_blocks == 0 && shift == 0) {
++      const uint16_t* nz_ctx = kZDC2D[nzeros].data();
++      for (size_t k = 1; k < size && nzeros != 0; ++k) {
++        const size_t ctx = static_cast<size_t>(nz_ctx[k]) + prev;
++        const size_t u_coeff = ANSSymbolReader::ReadHybridUintANSLocal<true>(
++            cmap[ctx], br, &br_local, &ans_local);
++        if (u_coeff != 0) {
++          const size_t magnitude = u_coeff >> 1;
++          const size_t neg_sign = (~u_coeff) & 1;
++          const ptrdiff_t coeff =
++              static_cast<ptrdiff_t>(magnitude ^ (neg_sign - 1));
++          if (ac_type == ACType::k16) {
++            block.ptr16[order[k]] += coeff;
++          } else {
++            block.ptr32[order[k]] += coeff;
++          }
++          prev = 1;
++          --nzeros;
++          // Unconditional: nzeros == 0 selects row 0, which the loop
++          // condition exits on without dereferencing.
++          nz_ctx = kZDC2D[nzeros].data();
++        } else {
++          prev = 0;
++        }
++      }
++    } else if (log2_covered_blocks == 0) {
++      const uint16_t* nz_ctx = kZDC2D[nzeros].data();
++      for (size_t k = 1; k < size && nzeros != 0; ++k) {
++        const size_t ctx = static_cast<size_t>(nz_ctx[k]) + prev;
++        const size_t u_coeff = ANSSymbolReader::ReadHybridUintANSLocal<true>(
++            cmap[ctx], br, &br_local, &ans_local);
++        if (u_coeff != 0) {
++          const size_t magnitude = u_coeff >> 1;
++          const size_t neg_sign = (~u_coeff) & 1;
++          const ptrdiff_t coeff =
++              static_cast<ptrdiff_t>((magnitude ^ (neg_sign - 1)) << shift);
++          if (ac_type == ACType::k16) {
++            block.ptr16[order[k]] += coeff;
++          } else {
++            block.ptr32[order[k]] += coeff;
++          }
++          prev = 1;
++          --nzeros;
++          nz_ctx = kZDC2D[nzeros].data();
++        } else {
++          prev = 0;
++        }
++      }
++    } else if (shift == 0) {
++      // k >> log2_covered_blocks == j is constant over each group of
++      // covered_blocks coefficients, so hoist nz_ctx[j] into `base` per
++      // group and refresh it only on a nonzero coefficient (which is the
++      // only event that decrements nzeros). The refresh is unconditional:
++      // the scaled index 0 is a valid row and both loops exit on
++      // nzeros == 0 without dereferencing it.
++      const uint16_t* nz_ctx =
++          ZeroDensityContextRow(nzeros, covered_blocks, log2_covered_blocks);
++      for (size_t j = 1; j < 64 && nzeros != 0; ++j) {
++        size_t base = nz_ctx[j];
++        for (size_t i = 0; i < covered_blocks && nzeros != 0; ++i) {
++          const size_t k = (j << log2_covered_blocks) + i;
++          const size_t ctx = static_cast<size_t>(base) + prev;
++          const size_t u_coeff =
++              ANSSymbolReader::ReadHybridUintANSLocal</*kPrefetch=*/true>(
++                  cmap[ctx], br, &br_local, &ans_local);
++          if (u_coeff != 0) {
++            const size_t magnitude = u_coeff >> 1;
++            const size_t neg_sign = (~u_coeff) & 1;
++            const ptrdiff_t coeff =
++                static_cast<ptrdiff_t>(magnitude ^ (neg_sign - 1));
++            if (ac_type == ACType::k16) {
++              block.ptr16[order[k]] += coeff;
++            } else {
++              block.ptr32[order[k]] += coeff;
++            }
++            prev = 1;
++            --nzeros;
++            nz_ctx = ZeroDensityContextRow(nzeros, covered_blocks,
++                                           log2_covered_blocks);
++            base = nz_ctx[j];
++          } else {
++            prev = 0;
++          }
++        }
++      }
+     } else {
+-      block.ptr32[order[k]] += coeff;
++      // Grouped as above, but with the per-pass shift applied.
++      const uint16_t* nz_ctx =
++          ZeroDensityContextRow(nzeros, covered_blocks, log2_covered_blocks);
++      for (size_t j = 1; j < 64 && nzeros != 0; ++j) {
++        size_t base = nz_ctx[j];
++        for (size_t i = 0; i < covered_blocks && nzeros != 0; ++i) {
++          const size_t k = (j << log2_covered_blocks) + i;
++          const size_t ctx = static_cast<size_t>(base) + prev;
++          const size_t u_coeff =
++              ANSSymbolReader::ReadHybridUintANSLocal</*kPrefetch=*/true>(
++                  cmap[ctx], br, &br_local, &ans_local);
++          if (u_coeff != 0) {
++            const size_t magnitude = u_coeff >> 1;
++            const size_t neg_sign = (~u_coeff) & 1;
++            const ptrdiff_t coeff =
++                static_cast<ptrdiff_t>((magnitude ^ (neg_sign - 1)) << shift);
++            if (ac_type == ACType::k16) {
++              block.ptr16[order[k]] += coeff;
++            } else {
++              block.ptr32[order[k]] += coeff;
++            }
++            prev = 1;
++            --nzeros;
++            nz_ctx = ZeroDensityContextRow(nzeros, covered_blocks,
++                                           log2_covered_blocks);
++            base = nz_ctx[j];
++          } else {
++            prev = 0;
++          }
++        }
++      }
++    }
++    decoder->RestoreANSLocalState(ans_local);
++    br->RestoreLocalState(br_local);
++  } else {
++    // Grouped by scaled index j == k >> log2_covered_blocks as in the
++    // ANS-local large-block loops above (for covered_blocks == 1 the
++    // inner loop runs once per k, with j == k). Refresh is
++    // unconditional; nzeros == 0 selects row 0 and exits both loops.
++    const uint16_t* nz_ctx =
++        ZeroDensityContextRow(nzeros, covered_blocks, log2_covered_blocks);
++    for (size_t j = 1; j < 64 && nzeros != 0; ++j) {
++      size_t base = nz_ctx[j];
++      for (size_t i = 0; i < covered_blocks && nzeros != 0; ++i) {
++        const size_t k = (j << log2_covered_blocks) + i;
++        const size_t ctx = static_cast<size_t>(base) + prev;
++        const size_t u_coeff =
++            decoder->ReadHybridUintClusteredInlined<uses_lz77>(cmap[ctx], br);
++        if (u_coeff != 0) {
++          const size_t magnitude = u_coeff >> 1;
++          const size_t neg_sign = (~u_coeff) & 1;
++          const ptrdiff_t coeff =
++              static_cast<ptrdiff_t>((magnitude ^ (neg_sign - 1)) << shift);
++          if (ac_type == ACType::k16) {
++            block.ptr16[order[k]] += coeff;
++          } else {
++            block.ptr32[order[k]] += coeff;
++          }
++          prev = 1;
++          --nzeros;
++          nz_ctx = ZeroDensityContextRow(nzeros, covered_blocks,
++                                         log2_covered_blocks);
++          base = nz_ctx[j];
++        } else {
++          prev = 0;
++        }
++      }
+     }
+-    prev = static_cast<size_t>(u_coeff != 0);
+-    nzeros -= prev;
+   }
+   if (JXL_UNLIKELY(nzeros != 0)) {
+     return JXL_FAILURE("Invalid AC: nzeros at end of block is %" PRIuS
+diff --git a/lib/jxl/modular/encoding/context_predict.h b/lib/jxl/modular/encoding/context_predict.h
+index 992e354..34b1098 100644
+--- a/lib/jxl/modular/encoding/context_predict.h
++++ b/lib/jxl/modular/encoding/context_predict.h
+@@ -72,11 +72,16 @@ struct State {
+   std::vector<uint32_t> pred_errors[kNumPredictors];
+   std::vector<int32_t> error;
+   const Header &header;
++  // True iff the actual p*C values are the defaults (16, 10, 7, 7, 7, 0, 0).
++  // Computed in the constructor from the p*C fields themselves, deliberately
++  // not from header.all_default: encoder presets can set these values
++  // without all_default being set.
++  bool is_default_coeffs = false;
+ 
+   // Allows to approximate division by a number from 1 to 64.
+   //  for (int i = 0; i < 64; i++) divlookup[i] = (1 << 24) / (i + 1);
+ 
+-  const uint32_t divlookup[64] = {
++  static constexpr uint32_t divlookup[64] = {
+       16777216, 8388608, 5592405, 4194304, 3355443, 2796202, 2396745, 2097152,
+       1864135,  1677721, 1525201, 1398101, 1290555, 1198372, 1118481, 1048576,
+       986895,   932067,  883011,  838860,  798915,  762600,  729444,  699050,
+@@ -85,18 +90,45 @@ struct State {
+       409200,   399457,  390167,  381300,  372827,  364722,  356962,  349525,
+       342392,   335544,  328965,  322638,  316551,  310689,  305040,  299593,
+       294337,   289262,  284359,  279620,  275036,  270600,  266305,  262144};
++  // Compact table for WeightedAverage: for any 4 weights summing to >= 16,
++  // right-shifting each by (log2(sum) - 4) yields a renormalized sum W' in
++  // [13, 31], so divlookup[W' - 1] only ever accesses entries 12..30.
++  static constexpr uint32_t divlookup19[19] = {1290555, 1198372, 1118481, 1048576, 986895, 932067, 883011, 838860,
++       798915, 762600, 729444, 699050, 671088, 645277, 621378, 599186, 578524,
++       559240, 541200};
+ 
+   constexpr static pixel_type_w AddBits(pixel_type_w x) {
+     return static_cast<uint64_t>(x) << kPredExtraBits;
+   }
+ 
++  // Precomputed ErrorWeight values for small error sums, one row per
++  // predictor: err_weight_fast[i][x] == ErrorWeight(x, header.w[i]) for
++  // x < kErrWeightFastSize. Built once in the constructor from the same
++  // formula (and the same header values) used by the general path, so the
++  // fast lookup is identical to ErrorWeight; larger sums fall back to
++  // ErrorWeight directly. The header is treated as immutable for the
++  // lifetime of a State (it is fully parsed / set before construction at
++  // every call site).
++  static constexpr size_t kErrWeightFastSize = 256;
++  uint32_t err_weight_fast[kNumPredictors][kErrWeightFastSize];
++
+   State(const Header &header, size_t xsize, size_t ysize) : header(header) {
++    is_default_coeffs = header.p1C == 16 && header.p2C == 10 &&
++                        header.p3Ca == 7 && header.p3Cb == 7 &&
++                        header.p3Cc == 7 && header.p3Cd == 0 &&
++                        header.p3Ce == 0;
+     // Extra margin to avoid out-of-bounds writes.
+     // All have space for two rows of data.
+     for (auto &pred_error : pred_errors) {
+       pred_error.resize((xsize + 2) * 2);
+     }
+     error.resize((xsize + 2) * 2);
++    for (size_t i = 0; i < kNumPredictors; i++) {
++      for (size_t x = 0; x < kErrWeightFastSize; x++) {
++        err_weight_fast[i][x] =
++            ErrorWeight(static_cast<uint64_t>(x), header.w[i]);
++      }
++    }
+   }
+ 
+   // Approximates 4+(maxweight<<24)/(x+1), avoiding division
+@@ -111,56 +143,129 @@ struct State {
+   JXL_INLINE pixel_type_w
+   WeightedAverage(const pixel_type_w *JXL_RESTRICT p,
+                   std::array<uint32_t, kNumPredictors> w) const {
+-    uint32_t weight_sum = 0;
+-    for (size_t i = 0; i < kNumPredictors; i++) {
+-      weight_sum += w[i];
+-    }
++    uint32_t weight_sum = w[0] + w[1] + w[2] + w[3];
+     JXL_DASSERT(weight_sum > 15);
+-    uint32_t log_weight = FloorLog2Nonzero(weight_sum);  // at least 4.
+-    weight_sum = 0;
+-    for (size_t i = 0; i < kNumPredictors; i++) {
+-      w[i] >>= log_weight - 4;
+-      weight_sum += w[i];
+-    }
+-    // for rounding.
+-    pixel_type_w sum = (weight_sum >> 1) - 1;
++    // Each weight is an ErrorWeight in [4, 4 + 15*2^24], so 16 <= weight_sum < 2^30
++    // (never wraps uint32_t; 32-bit FloorLog2Nonzero is exact).
++    const uint32_t shift =
++        static_cast<uint32_t>(FloorLog2Nonzero<uint32_t>(weight_sum)) - 4;
++    uint32_t w0 = w[0] >> shift;
++    uint32_t w1 = w[1] >> shift;
++    uint32_t w2 = w[2] >> shift;
++    uint32_t w3 = w[3] >> shift;
++    // Renormalized sum is always in [13, 31] for weight_sum >= 16.
++    uint32_t wsum = w0 + w1 + w2 + w3;
++    JXL_DASSERT(wsum >= 13 && wsum <= 31);
++    pixel_type_w sum = static_cast<pixel_type_w>(wsum >> 1) - 1;
++    sum += p[0] * static_cast<pixel_type_w>(w0);
++    sum += p[1] * static_cast<pixel_type_w>(w1);
++    sum += p[2] * static_cast<pixel_type_w>(w2);
++    sum += p[3] * static_cast<pixel_type_w>(w3);
++    return (sum * divlookup19[wsum - 13]) >> 24;
++  }
++
++  // Row-local pointers hoisted once per row on the caller's stack; never
++  // stored in (or mutating) State. pe_cur/pe_prev point to the disjoint
++  // halves [cur_row, cur_row+xsize+2) and [prev_row, prev_row+xsize+2) of
++  // each pred_errors[i] (they partition [0, 2*(xsize+2))), so marking both
++  // JXL_RESTRICT cannot alias in valid use. Likewise err_cur/err_prev.
++  struct RowPointers {
++    uint32_t *JXL_RESTRICT pe_cur[kNumPredictors];
++    uint32_t *JXL_RESTRICT pe_prev[kNumPredictors];
++    int32_t *JXL_RESTRICT err_cur;
++    const int32_t *JXL_RESTRICT err_prev;
++    size_t cur_row = 0;
++    size_t prev_row = 0;
++  };
++
++  RowPointers MakeRowPointers(size_t y, size_t xsize) {
++    RowPointers rp;
++    rp.cur_row = y & 1 ? 0 : (xsize + 2);
++    rp.prev_row = y & 1 ? (xsize + 2) : 0;
+     for (size_t i = 0; i < kNumPredictors; i++) {
+-      sum += p[i] * w[i];
++      rp.pe_cur[i] = pred_errors[i].data() + rp.cur_row;
++      rp.pe_prev[i] = pred_errors[i].data() + rp.prev_row;
+     }
+-    return (sum * divlookup[weight_sum - 1]) >> 24;
++    rp.err_cur = error.data() + rp.cur_row;
++    rp.err_prev = error.data() + rp.prev_row;
++    return rp;
+   }
+ 
+-  template <bool compute_properties>
++  // `properties` may be a `Properties*` (heap vector, general path) or a
++  // `StackProperties*` (specialized masked path); both support operator[].
++  // kInterior=true may only be used when 0 < x && x + 1 < xsize and `rp` is
++  // MakeRowPointers(y, xsize) for the current row; it drops the per-pixel
++  // y&1 / x-edge branches. The default generic path is unchanged for all
++  // other callers (including the encoder).
++  template <bool compute_properties, bool kInterior = false,
++            typename PropertiesPtr = Properties *>
+   JXL_INLINE pixel_type_w Predict(size_t x, size_t y, size_t xsize,
+                                   pixel_type_w N, pixel_type_w W,
+                                   pixel_type_w NE, pixel_type_w NW,
+-                                  pixel_type_w NN, Properties *properties,
+-                                  size_t offset) {
+-    size_t cur_row = y & 1 ? 0 : (xsize + 2);
+-    size_t prev_row = y & 1 ? (xsize + 2) : 0;
+-    size_t pos_N = prev_row + x;
+-    size_t pos_NE = x < xsize - 1 ? pos_N + 1 : pos_N;
+-    size_t pos_NW = x > 0 ? pos_N - 1 : pos_N;
++                                  pixel_type_w NN, PropertiesPtr properties,
++                                  size_t offset,
++                                  const RowPointers *JXL_RESTRICT rp =
++                                      nullptr) {
+     std::array<uint32_t, kNumPredictors> weights;
+-    for (size_t i = 0; i < kNumPredictors; i++) {
+-      // pred_errors[pos_N] also contains the error of pixel W.
+-      // pred_errors[pos_NW] also contains the error of pixel WW.
+-      weights[i] = pred_errors[i][pos_N] + pred_errors[i][pos_NE] +
+-                   pred_errors[i][pos_NW];
+-      weights[i] = ErrorWeight(weights[i], header.w[i]);
++    pixel_type_w teW, teN, teNW, teNE;
++    if constexpr (kInterior) {
++      JXL_DASSERT(rp != nullptr);
++      JXL_DASSERT(x > 0 && x + 1 < xsize);
++      (void)y;
++      (void)xsize;
++      for (size_t i = 0; i < kNumPredictors; i++) {
++        // pe_prev[i][x-1/x/x+1] == pred_errors[i][pos_NW/pos_N/pos_NE]:
++        // pred_errors[pos_N] also contains the error of pixel W and
++        // pred_errors[pos_NW] also contains the error of pixel WW.
++        weights[i] = rp->pe_prev[i][x] + rp->pe_prev[i][x + 1] +
++                     rp->pe_prev[i][x - 1];
++        // Identical to ErrorWeight(weights[i], header.w[i]): the table
++        // holds exactly ErrorWeight(x, header.w[i]) for x < kErrWeightFastSize.
++        weights[i] =
++            weights[i] < kErrWeightFastSize
++                ? err_weight_fast[i][weights[i]]
++                : ErrorWeight(weights[i], header.w[i]);
++      }
++      N = AddBits(N);
++      W = AddBits(W);
++      NE = AddBits(NE);
++      // NW/NN AddBits are deferred to the generic path below (J01): with
++      // default coefficients p3Cd == p3Ce == 0, so the NW/NN pixels are
++      // dead in prediction[3]. teNW (the NW error) is still loaded below
++      // and used by prediction[2] and prediction[3] in both paths.
++      teW = rp->err_cur[x - 1];
++      teN = rp->err_prev[x];
++      teNW = rp->err_prev[x - 1];
++      teNE = rp->err_prev[x + 1];
++    } else {
++      (void)rp;
++      size_t cur_row = y & 1 ? 0 : (xsize + 2);
++      size_t prev_row = y & 1 ? (xsize + 2) : 0;
++      size_t pos_N = prev_row + x;
++      size_t pos_NE = x < xsize - 1 ? pos_N + 1 : pos_N;
++      size_t pos_NW = x > 0 ? pos_N - 1 : pos_N;
++      for (size_t i = 0; i < kNumPredictors; i++) {
++        // pred_errors[pos_N] also contains the error of pixel W.
++        // pred_errors[pos_NW] also contains the error of pixel WW.
++        weights[i] = pred_errors[i][pos_N] + pred_errors[i][pos_NE] +
++                     pred_errors[i][pos_NW];
++        // Identical to ErrorWeight(weights[i], header.w[i]): the table holds
++        // exactly ErrorWeight(x, header.w[i]) for x < kErrWeightFastSize.
++        weights[i] =
++            weights[i] < kErrWeightFastSize
++                ? err_weight_fast[i][weights[i]]
++                : ErrorWeight(weights[i], header.w[i]);
++      }
++      N = AddBits(N);
++      W = AddBits(W);
++      NE = AddBits(NE);
++      // NW/NN AddBits are deferred to the generic path below (J01).
++      teW = x == 0 ? 0 : error[cur_row + x - 1];
++      teN = error[pos_N];
++      teNW = error[pos_NW];
++      teNE = error[pos_NE];
+     }
+-
+-    N = AddBits(N);
+-    W = AddBits(W);
+-    NE = AddBits(NE);
+-    NW = AddBits(NW);
+-    NN = AddBits(NN);
+-
+-    pixel_type_w teW = x == 0 ? 0 : error[cur_row + x - 1];
+-    pixel_type_w teN = error[pos_N];
+-    pixel_type_w teNW = error[pos_NW];
+     pixel_type_w sumWN = teN + teW;
+-    pixel_type_w teNE = error[pos_NE];
+ 
+     if (compute_properties) {
+       pixel_type_w p = teW;
+@@ -171,12 +276,26 @@ struct State {
+     }
+ 
+     prediction[0] = W + NE - N;
+-    prediction[1] = N - (((sumWN + teNE) * header.p1C) >> 5);
+-    prediction[2] = W - (((sumWN + teNW) * header.p2C) >> 5);
+-    prediction[3] =
+-        N - ((teNW * header.p3Ca + teN * header.p3Cb + teNE * header.p3Cc +
+-              (NN - N) * header.p3Cd + (NW - W) * header.p3Ce) >>
+-             5);
++    if (is_default_coeffs) {
++      // p1C==16, p2C==10, p3Ca==p3Cb==p3Cc==7, p3Cd==p3Ce==0. Signed >>
++      // on pixel_type_w is arithmetic (floor division by 2^k), so these
++      // reduced forms are exactly equivalent to the generic ones:
++      //   ((x * 16) >> 5) == (x >> 1)
++      //   ((x * 10) >> 5) == ((x * 5) >> 4)
++      //   ((a*7 + b*7 + c*7) >> 5) == (((a + b + c) * 7) >> 5)
++      prediction[1] = N - ((sumWN + teNE) >> 1);
++      prediction[2] = W - (((sumWN + teNW) * 5) >> 4);
++      prediction[3] = N - (((teNW + teN + teNE) * 7) >> 5);
++    } else {
++      NW = AddBits(NW);
++      NN = AddBits(NN);
++      prediction[1] = N - (((sumWN + teNE) * header.p1C) >> 5);
++      prediction[2] = W - (((sumWN + teNW) * header.p2C) >> 5);
++      prediction[3] =
++          N - ((teNW * header.p3Ca + teN * header.p3Cb + teNE * header.p3Cc +
++                (NN - N) * header.p3Cd + (NW - W) * header.p3Ce) >>
++               5);
++    }
+ 
+     pred = WeightedAverage(prediction, weights);
+ 
+@@ -192,20 +311,45 @@ struct State {
+     return (pred + kPredictionRound) >> kPredExtraBits;
+   }
+ 
++  // kInterior=true: same precondition and `rp` contract as Predict above.
++  // pe_prev[i][x+1] is pred_errors[i][prev_row + x + 1], in bounds and in
++  // the prev half, hence disjoint from pe_cur[i][x] (the cur half).
++  template <bool kInterior = false>
+   JXL_INLINE void UpdateErrors(pixel_type_w val, size_t x, size_t y,
+-                               size_t xsize) {
+-    size_t cur_row = y & 1 ? 0 : (xsize + 2);
+-    size_t prev_row = y & 1 ? (xsize + 2) : 0;
+-    val = AddBits(val);
+-    error[cur_row + x] = pred - val;
+-    for (size_t i = 0; i < kNumPredictors; i++) {
+-      pixel_type_w err =
+-          (std::abs(prediction[i] - val) + kPredictionRound) >> kPredExtraBits;
+-      // For predicting in the next row.
+-      pred_errors[i][cur_row + x] = err;
+-      // Add the error on this pixel to the error on the NE pixel. This has the
+-      // effect of adding the error on this pixel to the E and EE pixels.
+-      pred_errors[i][prev_row + x + 1] += err;
++                               size_t xsize,
++                               const RowPointers *JXL_RESTRICT rp = nullptr) {
++    if constexpr (kInterior) {
++      JXL_DASSERT(rp != nullptr);
++      JXL_DASSERT(x > 0 && x + 1 < xsize);
++      (void)y;
++      (void)xsize;
++      val = AddBits(val);
++      rp->err_cur[x] = pred - val;
++      for (size_t i = 0; i < kNumPredictors; i++) {
++        pixel_type_w err =
++            (std::abs(prediction[i] - val) + kPredictionRound) >>
++            kPredExtraBits;
++        // For predicting in the next row.
++        rp->pe_cur[i][x] = err;
++        // Add the error on this pixel to the error on the NE pixel. This has
++        // the effect of adding the error on this pixel to the E and EE pixels.
++        rp->pe_prev[i][x + 1] += err;
++      }
++    } else {
++      (void)rp;
++      size_t cur_row = y & 1 ? 0 : (xsize + 2);
++      size_t prev_row = y & 1 ? (xsize + 2) : 0;
++      val = AddBits(val);
++      error[cur_row + x] = pred - val;
++      for (size_t i = 0; i < kNumPredictors; i++) {
++        pixel_type_w err = (std::abs(prediction[i] - val) + kPredictionRound) >>
++                           kPredExtraBits;
++        // For predicting in the next row.
++        pred_errors[i][cur_row + x] = err;
++        // Add the error on this pixel to the error on the NE pixel. This has
++        // the effect of adding the error on this pixel to the E and EE pixels.
++        pred_errors[i][prev_row + x + 1] += err;
++      }
+     }
+   }
+ };
+@@ -381,24 +525,62 @@ static constexpr size_t kNumNonrefProperties =
+ constexpr size_t kWPProp = kNumNonrefProperties - weighted::kNumProperties;
+ constexpr size_t kGradientProp = 9;
+ 
++// Fixed-size stack property array (no std::vector indirection) for the
++// masked specialization. Supports operator[] so it can be passed to
++// weighted::State::Predict like a Properties*.
++struct StackProperties {
++  int32_t v[kNumNonrefProperties];
++  int32_t &operator[](size_t i) { return v[i]; }
++  int32_t operator[](size_t i) const { return v[i]; }
++};
++
++// Summary of properties and leaf predictors/multipliers used by `tree`.
++// prop_mask is ~0u if any node references a property outside
++// [0, kNumNonrefProperties), forcing fallback to the general path so
++// StackProperties is never read out of bounds.
++struct TreeFastInfo {
++  uint32_t prop_mask = 0;
++  bool all_wp_only = true;
++  bool all_mult_one = true;
++};
++
++inline TreeFastInfo AnalyzeFlatTree(const FlatTree &tree) {
++  TreeFastInfo info;
++  for (const auto &node : tree) {
++    if (node.property0 < 0) {
++      if (node.predictor != Predictor::Weighted) info.all_wp_only = false;
++      if (node.multiplier != 1) info.all_mult_one = false;
++      continue;
++    }
++    const int32_t props[3] = {node.property0, node.properties[0],
++                              node.properties[1]};
++    for (int32_t p : props) {
++      if (p < 0 || p >= static_cast<int32_t>(kNumNonrefProperties)) {
++        info.prop_mask = ~0u;
++        return info;
++      }
++      info.prop_mask |= (1u << static_cast<uint32_t>(p));
++    }
++  }
++  return info;
++}
++
+ // Clamps gradient to the min/max of n, w (and l, implicitly).
++// grad = n + w - l is computed in pixel_type_w (int64_t): inputs are int32_t
++// pixels, so |n + w - l| < 2^33 and cannot overflow int64_t, whereas the
++// int32_t intermediate in the previous version could wrap. The clamped
++// result lies between m and M, hence fits int32_t. std::min/std::max on
++// int64_t compile to branchless cmov/min/max.
+ static JXL_INLINE int32_t ClampedGradient(const int32_t n, const int32_t w,
+                                           const int32_t l) {
+-  const int32_t m = std::min(n, w);
+-  const int32_t M = std::max(n, w);
+-  // The end result of this operation doesn't overflow or underflow if the
+-  // result is between m and M, but the intermediate value may overflow, so we
+-  // do the intermediate operations in uint32_t and check later if we had an
+-  // overflow or underflow condition comparing m, M and l directly.
+-  // grad = M + m - l = n + w - l
+-  const int32_t grad =
+-      static_cast<int32_t>(static_cast<uint32_t>(n) + static_cast<uint32_t>(w) -
+-                           static_cast<uint32_t>(l));
+-  // We use two sets of ternary operators to force the evaluation of them in
+-  // any case, allowing the compiler to avoid branches and use cmovl/cmovg in
+-  // x86.
+-  const int32_t grad_clamp_M = (l < m) ? M : grad;
+-  return (l > M) ? m : grad_clamp_M;
++  const pixel_type_w grad = static_cast<pixel_type_w>(n) +
++                            static_cast<pixel_type_w>(w) -
++                            static_cast<pixel_type_w>(l);
++  const pixel_type_w m = std::min(static_cast<pixel_type_w>(n),
++                                  static_cast<pixel_type_w>(w));
++  const pixel_type_w M = std::max(static_cast<pixel_type_w>(n),
++                                  static_cast<pixel_type_w>(w));
++  return static_cast<int32_t>(std::max(m, std::min(M, grad)));
+ }
+ 
+ inline pixel_type_w Select(pixel_type_w a, pixel_type_w b, pixel_type_w c) {
+@@ -466,7 +648,8 @@ enum PredictorMode {
+   kUseWP = 2,
+   kForceComputeProperties = 4,
+   kAllPredictions = 8,
+-  kNoEdgeCases = 16
++  kNoEdgeCases = 16,
++  kWPInterior = 32
+ };
+ 
+ JXL_INLINE pixel_type_w PredictOne(Predictor p, pixel_type_w left,
+@@ -516,12 +699,18 @@ JXL_INLINE PredictionResult Predict(
+     Properties *p, size_t w, const pixel_type *JXL_RESTRICT pp,
+     const ptrdiff_t onerow, const size_t x, const size_t y, Predictor predictor,
+     const MATreeLookup *lookup, const Channel *references,
+-    weighted::State *wp_state, pixel_type_w *predictions) {
++    weighted::State *wp_state, pixel_type_w *predictions,
++    const weighted::State::RowPointers *JXL_RESTRICT row_ptrs = nullptr) {
+   // We start in position 3 because of 2 static properties + y.
+   size_t offset = 3;
+   constexpr bool compute_properties =
+       !!(mode & kUseTree) || !!(mode & kForceComputeProperties);
+   constexpr bool nec = !!(mode & kNoEdgeCases);
++  if constexpr (mode & kWPInterior) {
++    // The kNoEdgeCases loads below read toptop at pp[-onerow - onerow]
++    // unconditionally, which is in bounds only for y > 1.
++    JXL_DASSERT(y > 1);
++  }
+   pixel_type_w left = (nec || x ? pp[-1] : (y ? pp[-onerow] : 0));
+   pixel_type_w top = (nec || y ? pp[-onerow] : left);
+   pixel_type_w topleft = (nec || (x && y) ? pp[-1 - onerow] : left);
+@@ -556,8 +745,14 @@ JXL_INLINE PredictionResult Predict(
+ 
+   pixel_type_w wp_pred = 0;
+   if (mode & kUseWP) {
+-    wp_pred = wp_state->Predict<compute_properties>(
+-        x, y, w, top, left, topright, topleft, toptop, p, offset);
++    if constexpr (mode & kWPInterior) {
++      JXL_DASSERT(row_ptrs != nullptr);
++      wp_pred = wp_state->Predict<compute_properties, /*kInterior=*/true>(
++          x, y, w, top, left, topright, topleft, toptop, p, offset, row_ptrs);
++    } else {
++      wp_pred = wp_state->Predict<compute_properties>(
++          x, y, w, top, left, topright, topleft, toptop, p, offset);
++    }
+   }
+   if (!nec && compute_properties) {
+     offset += weighted::kNumProperties;
+@@ -652,6 +847,123 @@ JXL_INLINE PredictionResult PredictTreeWPNEC(Properties *p, size_t w,
+       p, w, pp, onerow, x, y, Predictor::Zero, &tree_lookup, &references,
+       wp_state, /*predictions=*/nullptr);
+ }
++// Only for y > 1, 2 <= x, x + 1 < w and empty references, with
++// rp == wp_state->MakeRowPointers(y, w). The caller must pair this with
++// UpdateErrors<true>(..., rp) and must not use it at x == 0 / x == w - 1.
++JXL_INLINE PredictionResult PredictTreeWPNEC_Interior(
++    Properties *p, size_t w, const pixel_type *JXL_RESTRICT pp,
++    const ptrdiff_t onerow, size_t x, size_t y,
++    const MATreeLookup &tree_lookup, const Channel &references,
++    weighted::State *wp_state,
++    const weighted::State::RowPointers *JXL_RESTRICT rp) {
++  JXL_DASSERT(y > 1);
++  return detail::Predict<detail::kUseTree | detail::kUseWP |
++                         detail::kNoEdgeCases | detail::kWPInterior>(
++      p, w, pp, onerow, x, y, Predictor::Zero, &tree_lookup, &references,
++      wp_state, /*predictions=*/nullptr, rp);
++}
++
++// Compile-time masked specialization of PredictTreeWPNEC. When kWpOnly is true,
++// skips loading leftleft / toprightright and bypasses the 14-way PredictOne switch.
++template <uint32_t kMask, bool kWpOnly = false, bool kInterior = false>
++JXL_INLINE PredictionResult PredictTreeWPNEC_Masked(
++    StackProperties *JXL_RESTRICT p, size_t w,
++    const pixel_type *JXL_RESTRICT pp, const ptrdiff_t onerow, const size_t x,
++    const size_t y, const FlatDecisionNode *JXL_RESTRICT nodes,
++    weighted::State *wp_state,
++    const weighted::State::RowPointers *JXL_RESTRICT rp = nullptr) {
++  if constexpr (kInterior) {
++    // The toptop load below (pp[-onerow - onerow]) is in bounds only
++    // for y > 1; interior callers are under the encoding-loop y > 1 guard.
++    JXL_DASSERT(y > 1);
++  }
++  const pixel_type_w left = pp[-1];
++  const pixel_type_w top = pp[-onerow];
++  const pixel_type_w topright = pp[1 - onerow];
++  // With default coefficients (wp_state->is_default_coeffs), the NW pixel
++  // (topleft) and NN pixel (toptop) are dead inside weighted::State::Predict
++  // (p3Cd == p3Ce == 0 terms). Skip those loads unless another use needs
++  // them: topleft for properties 8-11 / PredictOne, toptop for property 13 /
++  // PredictOne (Average4). teNW (the NW error) is unaffected.
++  pixel_type_w topleft = 0;
++  if (!kWpOnly || !wp_state->is_default_coeffs ||
++      (kMask & ((1u << 8) | (1u << 9) | (1u << 10) | (1u << 11))) != 0) {
++    topleft = pp[-1 - onerow];
++  }
++  pixel_type_w toptop = 0;
++  if (!kWpOnly || !wp_state->is_default_coeffs || (kMask & (1u << 13)) != 0) {
++    toptop = pp[-onerow - onerow];
++  }
++  pixel_type_w leftleft = 0;
++  pixel_type_w toprightright = 0;
++  if constexpr (!kWpOnly || ((kMask & (1u << 14)) != 0)) {
++    leftleft = pp[-2];
++  }
++  if constexpr (!kWpOnly) {
++    toprightright = pp[2 - onerow];
++  }
++
++  if constexpr ((kMask & (1u << 3)) != 0) (*p)[3] = static_cast<int32_t>(x);
++  if constexpr ((kMask & (1u << 4)) != 0) (*p)[4] = top > 0 ? top : -top;
++  if constexpr ((kMask & (1u << 5)) != 0) (*p)[5] = left > 0 ? left : -left;
++  if constexpr ((kMask & (1u << 6)) != 0) (*p)[6] = top;
++  if constexpr ((kMask & (1u << 7)) != 0) (*p)[7] = left;
++  if constexpr ((kMask & (1u << 8)) != 0) (*p)[8] = left - (*p)[9];
++  if constexpr (((kMask & (1u << 9)) != 0) || ((kMask & (1u << 8)) != 0)) {
++    (*p)[9] = left + top - topleft;
++  }
++  if constexpr ((kMask & (1u << 10)) != 0) (*p)[10] = left - topleft;
++  if constexpr ((kMask & (1u << 11)) != 0) (*p)[11] = topleft - top;
++  if constexpr ((kMask & (1u << 12)) != 0) (*p)[12] = top - topright;
++  if constexpr ((kMask & (1u << 13)) != 0) (*p)[13] = top - toptop;
++  if constexpr ((kMask & (1u << 14)) != 0) (*p)[14] = left - leftleft;
++
++  constexpr bool kWpProp = ((kMask & (1u << 15)) != 0);
++  pixel_type_w wp_pred;
++  if constexpr (kInterior) {
++    JXL_DASSERT(rp != nullptr);
++    wp_pred = wp_state->Predict<kWpProp, /*kInterior=*/true>(
++        x, y, w, top, left, topright, topleft, toptop, p,
++        /*offset=*/kWPProp, rp);
++  } else {
++    wp_pred = wp_state->Predict<kWpProp>(
++        x, y, w, top, left, topright, topleft, toptop, p,
++        /*offset=*/kWPProp);
++  }
++
++  uint32_t pos = 0;
++  while (true) {
++#define TRAVERSE_MASKED_STEP                                             \
++  {                                                                      \
++    const FlatDecisionNode &node = nodes[pos];                           \
++    if (node.property0 < 0) {                                            \
++      PredictionResult result;                                           \
++      result.context = static_cast<int>(node.childID);                   \
++      result.multiplier = node.multiplier;                               \
++      result.predictor = node.predictor;                                 \
++      if constexpr (kWpOnly) {                                           \
++        result.guess = node.predictor_offset + wp_pred;                  \
++      } else {                                                           \
++        result.guess = node.predictor_offset +                           \
++                       detail::PredictOne(node.predictor, left, top,     \
++                                          toptop, topleft, topright,     \
++                                          leftleft, toprightright,       \
++                                          wp_pred);                      \
++      }                                                                  \
++      return result;                                                     \
++    }                                                                    \
++    const bool p0 = (*p)[node.property0] <= node.splitval0;              \
++    const uint32_t off0 =                                                \
++        (*p)[node.properties[0]] <= node.splitvals[0] ? 1u : 0u;         \
++    const uint32_t off1 =                                                \
++        2u | ((*p)[node.properties[1]] <= node.splitvals[1] ? 1u : 0u);  \
++    pos = node.childID + (p0 ? off1 : off0);                             \
++  }
++    TRAVERSE_MASKED_STEP;
++    TRAVERSE_MASKED_STEP;
++#undef TRAVERSE_MASKED_STEP
++  }
++}
+ 
+ inline PredictionResult PredictLearn(Properties *p, size_t w,
+                                      const pixel_type *JXL_RESTRICT pp,
+diff --git a/lib/jxl/modular/encoding/encoding.cc b/lib/jxl/modular/encoding/encoding.cc
+index 475dc0c..216983f 100644
+--- a/lib/jxl/modular/encoding/encoding.cc
++++ b/lib/jxl/modular/encoding/encoding.cc
+@@ -290,16 +290,37 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
+                multiplier == 1) {
+       JXL_DEBUG_V(8, "Gradient very fast track.");
+       const ptrdiff_t onerow = channel.plane.PixelsPerRow();
+-      for (size_t y = 0; y < channel.h; y++) {
+-        pixel_type *JXL_RESTRICT r = channel.Row(y);
+-        for (size_t x = 0; x < channel.w; x++) {
+-          pixel_type left = (x ? r[x - 1] : y ? *(r + x - onerow) : 0);
+-          pixel_type top = (y ? *(r + x - onerow) : left);
+-          pixel_type topleft = (x && y ? *(r + x - 1 - onerow) : left);
+-          pixel_type guess = ClampedGradient(top, left, topleft);
+-          uint64_t v = reader->ReadHybridUintClusteredMaybeInlined<uses_lz77>(
+-              ctx_id, br);
+-          r[x] = make_pixel(v, 1, guess);
++      if (!uses_lz77 && !reader->UsePrefixCode()) {
++        for (size_t y = 0; y < channel.h; y++) {
++          pixel_type *JXL_RESTRICT r = channel.Row(y);
++          BitReader::LocalState br_local = br->SaveLocalState();
++          ANSSymbolReader::ANSLocalState ans_local =
++              reader->SaveANSLocalState();
++          for (size_t x = 0; x < channel.w; x++) {
++            pixel_type left = (x ? r[x - 1] : y ? *(r + x - onerow) : 0);
++            pixel_type top = (y ? *(r + x - onerow) : left);
++            pixel_type topleft = (x && y ? *(r + x - 1 - onerow) : left);
++            pixel_type guess = ClampedGradient(top, left, topleft);
++            uint64_t v = ANSSymbolReader::ReadHybridUintANSLocal<false>(
++                ctx_id, br, &br_local, &ans_local);
++            r[x] = make_pixel(v, 1, guess);
++          }
++          reader->RestoreANSLocalState(ans_local);
++          br->RestoreLocalState(br_local);
++        }
++      } else {
++        for (size_t y = 0; y < channel.h; y++) {
++          pixel_type *JXL_RESTRICT r = channel.Row(y);
++          for (size_t x = 0; x < channel.w; x++) {
++            pixel_type left = (x ? r[x - 1] : y ? *(r + x - onerow) : 0);
++            pixel_type top = (y ? *(r + x - onerow) : left);
++            pixel_type topleft = (x && y ? *(r + x - 1 - onerow) : left);
++            pixel_type guess = ClampedGradient(top, left, topleft);
++            uint64_t v =
++                reader->ReadHybridUintClusteredMaybeInlined<uses_lz77>(ctx_id,
++                                                                       br);
++            r[x] = make_pixel(v, 1, guess);
++          }
+         }
+       }
+       return true;
+@@ -318,21 +339,46 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
+   if (is_gradient_only) {
+     JXL_DEBUG_V(8, "Gradient fast track.");
+     const ptrdiff_t onerow = channel.plane.PixelsPerRow();
+-    for (size_t y = 0; y < channel.h; y++) {
+-      pixel_type *JXL_RESTRICT r = channel.Row(y);
+-      for (size_t x = 0; x < channel.w; x++) {
+-        pixel_type_w left = (x ? r[x - 1] : y ? *(r + x - onerow) : 0);
+-        pixel_type_w top = (y ? *(r + x - onerow) : left);
+-        pixel_type_w topleft = (x && y ? *(r + x - 1 - onerow) : left);
+-        int32_t guess = ClampedGradient(top, left, topleft);
+-        PropertyVal prop = static_cast<PropertyVal>(
+-            static_cast<uint32_t>(top + left - topleft));
+-        uint32_t pos = kPropRangeFast +
+-                       jxl::Clamp1(prop, -kPropRangeFast, kPropRangeFast - 1);
+-        uint32_t ctx_id = tree_lut.context_lookup[pos];
+-        uint64_t v =
+-            reader->ReadHybridUintClusteredMaybeInlined<uses_lz77>(ctx_id, br);
+-        r[x] = make_pixel(v, 1, guess);
++    if (!uses_lz77 && !reader->UsePrefixCode()) {
++      for (size_t y = 0; y < channel.h; y++) {
++        pixel_type *JXL_RESTRICT r = channel.Row(y);
++        BitReader::LocalState br_local = br->SaveLocalState();
++        ANSSymbolReader::ANSLocalState ans_local =
++            reader->SaveANSLocalState();
++        for (size_t x = 0; x < channel.w; x++) {
++          pixel_type_w left = (x ? r[x - 1] : y ? *(r + x - onerow) : 0);
++          pixel_type_w top = (y ? *(r + x - onerow) : left);
++          pixel_type_w topleft = (x && y ? *(r + x - 1 - onerow) : left);
++          int32_t guess = ClampedGradient(top, left, topleft);
++          PropertyVal prop = static_cast<PropertyVal>(
++              static_cast<uint32_t>(top + left - topleft));
++          uint32_t pos = kPropRangeFast +
++                         jxl::Clamp1(prop, -kPropRangeFast, kPropRangeFast - 1);
++          uint32_t ctx_id = tree_lut.context_lookup[pos];
++          uint64_t v = ANSSymbolReader::ReadHybridUintANSLocal<false>(
++              ctx_id, br, &br_local, &ans_local);
++          r[x] = make_pixel(v, 1, guess);
++        }
++        reader->RestoreANSLocalState(ans_local);
++        br->RestoreLocalState(br_local);
++      }
++    } else {
++      for (size_t y = 0; y < channel.h; y++) {
++        pixel_type *JXL_RESTRICT r = channel.Row(y);
++        for (size_t x = 0; x < channel.w; x++) {
++          pixel_type_w left = (x ? r[x - 1] : y ? *(r + x - onerow) : 0);
++          pixel_type_w top = (y ? *(r + x - onerow) : left);
++          pixel_type_w topleft = (x && y ? *(r + x - 1 - onerow) : left);
++          int32_t guess = ClampedGradient(top, left, topleft);
++          PropertyVal prop = static_cast<PropertyVal>(
++              static_cast<uint32_t>(top + left - topleft));
++          uint32_t pos = kPropRangeFast +
++                         jxl::Clamp1(prop, -kPropRangeFast, kPropRangeFast - 1);
++          uint32_t ctx_id = tree_lut.context_lookup[pos];
++          uint64_t v = reader->ReadHybridUintClusteredMaybeInlined<uses_lz77>(
++              ctx_id, br);
++          r[x] = make_pixel(v, 1, guess);
++        }
+       }
+     }
+   } else if (!uses_lz77 && is_wp_only && channel.w > 8) {
+@@ -366,19 +412,41 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
+         r[x] = make_pixel(v, 1, guess);
+         wp_state.UpdateErrors(r[x], x, y, channel.w);
+       }
+-      for (x = 1; x + 1 < channel.w; x++) {
+-        size_t offset = 0;
+-        int32_t guess = wp_state.Predict</*compute_properties=*/true>(
+-            x, y, channel.w, rtop[x], r[x - 1], rtopright[x], rtopleft[x],
+-            rtoptop[x], &properties, offset);
+-        uint32_t pos =
+-            kPropRangeFast +
+-            jxl::Clamp1(properties[0], -kPropRangeFast, kPropRangeFast - 1);
+-        uint32_t ctx_id = tree_lut.context_lookup[pos];
+-        uint64_t v =
+-            reader->ReadHybridUintClusteredInlined<uses_lz77>(ctx_id, br);
+-        r[x] = make_pixel(v, 1, guess);
+-        wp_state.UpdateErrors(r[x], x, y, channel.w);
++      if (!uses_lz77 && !reader->UsePrefixCode()) {
++        BitReader::LocalState br_local = br->SaveLocalState();
++        ANSSymbolReader::ANSLocalState ans_local =
++            reader->SaveANSLocalState();
++        for (x = 1; x + 1 < channel.w; x++) {
++          size_t offset = 0;
++          int32_t guess = wp_state.Predict</*compute_properties=*/true>(
++              x, y, channel.w, rtop[x], r[x - 1], rtopright[x], rtopleft[x],
++              rtoptop[x], &properties, offset);
++          uint32_t pos =
++              kPropRangeFast +
++              jxl::Clamp1(properties[0], -kPropRangeFast, kPropRangeFast - 1);
++          uint32_t ctx_id = tree_lut.context_lookup[pos];
++          uint64_t v = ANSSymbolReader::ReadHybridUintANSLocal<false>(
++              ctx_id, br, &br_local, &ans_local);
++          r[x] = make_pixel(v, 1, guess);
++          wp_state.UpdateErrors(r[x], x, y, channel.w);
++        }
++        reader->RestoreANSLocalState(ans_local);
++        br->RestoreLocalState(br_local);
++      } else {
++        for (x = 1; x + 1 < channel.w; x++) {
++          size_t offset = 0;
++          int32_t guess = wp_state.Predict</*compute_properties=*/true>(
++              x, y, channel.w, rtop[x], r[x - 1], rtopright[x], rtopleft[x],
++              rtoptop[x], &properties, offset);
++          uint32_t pos =
++              kPropRangeFast +
++              jxl::Clamp1(properties[0], -kPropRangeFast, kPropRangeFast - 1);
++          uint32_t ctx_id = tree_lut.context_lookup[pos];
++          uint64_t v =
++              reader->ReadHybridUintClusteredInlined<uses_lz77>(ctx_id, br);
++          r[x] = make_pixel(v, 1, guess);
++          wp_state.UpdateErrors(r[x], x, y, channel.w);
++        }
+       }
+       {
+         size_t offset = 0;
+@@ -419,13 +487,29 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
+               reader->ReadHybridUintClustered<uses_lz77>(res.context, br);
+           p[x] = make_pixel(v, res.multiplier, res.guess);
+         }
+-        for (size_t x = 2; x < channel.w - 2; x++) {
+-          PredictionResult res =
+-              PredictTreeNoWPNEC(&properties, channel.w, p + x, onerow, x, y,
+-                                 tree_lookup, references);
+-          uint64_t v = reader->ReadHybridUintClusteredInlined<uses_lz77>(
+-              res.context, br);
+-          p[x] = make_pixel(v, res.multiplier, res.guess);
++        if (!uses_lz77 && !reader->UsePrefixCode()) {
++          BitReader::LocalState br_local = br->SaveLocalState();
++          ANSSymbolReader::ANSLocalState ans_local =
++              reader->SaveANSLocalState();
++          for (size_t x = 2; x < channel.w - 2; x++) {
++            PredictionResult res =
++                PredictTreeNoWPNEC(&properties, channel.w, p + x, onerow, x, y,
++                                   tree_lookup, references);
++            uint64_t v = ANSSymbolReader::ReadHybridUintANSLocal<false>(
++                res.context, br, &br_local, &ans_local);
++            p[x] = make_pixel(v, res.multiplier, res.guess);
++          }
++          reader->RestoreANSLocalState(ans_local);
++          br->RestoreLocalState(br_local);
++        } else {
++          for (size_t x = 2; x < channel.w - 2; x++) {
++            PredictionResult res =
++                PredictTreeNoWPNEC(&properties, channel.w, p + x, onerow, x, y,
++                                   tree_lookup, references);
++            uint64_t v = reader->ReadHybridUintClusteredInlined<uses_lz77>(
++                res.context, br);
++            p[x] = make_pixel(v, res.multiplier, res.guess);
++          }
+         }
+         for (size_t x = channel.w - 2; x < channel.w; x++) {
+           PredictionResult res =
+@@ -456,6 +540,23 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
+         Channel::Create(memory_manager,
+                         properties.size() - kNumNonrefProperties, channel.w));
+     weighted::State wp_state(wp_header, channel.w, channel.h);
++    const TreeFastInfo tree_info = AnalyzeFlatTree(tree);
++    const uint32_t eff_mask =
++        tree_info.prop_mask == ~0u
++            ? ~0u
++            : (tree_info.prop_mask |
++               ((tree_info.prop_mask & (1u << 8)) != 0 ? (1u << 9) : 0u));
++    constexpr uint32_t kMaskTight =
++        (1u << 0) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 15);
++    constexpr uint32_t kMaskSuper = (1u << 0) | (1u << 8) | (1u << 9) |
++                                    (1u << 10) | (1u << 11) | (1u << 12) |
++                                    (1u << 15);
++    const bool use_tight =
++        references.w == 0 && ((eff_mask & ~kMaskTight) == 0);
++    const bool use_masked =
++        references.w == 0 && ((eff_mask & ~kMaskSuper) == 0);
++    const bool use_ans_local = !uses_lz77 && !reader->UsePrefixCode();
++    const FlatDecisionNode *JXL_RESTRICT tree_nodes = tree.data();
+     for (size_t y = 0; y < channel.h; y++) {
+       pixel_type *JXL_RESTRICT p = channel.Row(y);
+       InitPropsRow(&properties, static_props, y);
+@@ -470,14 +571,117 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
+           p[x] = make_pixel(v, res.multiplier, res.guess);
+           wp_state.UpdateErrors(p[x], x, y, channel.w);
+         }
+-        for (size_t x = 2; x < channel.w - 2; x++) {
+-          PredictionResult res =
+-              PredictTreeWPNEC(&properties, channel.w, p + x, onerow, x, y,
+-                               tree_lookup, references, &wp_state);
+-          uint64_t v = reader->ReadHybridUintClusteredInlined<uses_lz77>(
+-              res.context, br);
+-          p[x] = make_pixel(v, res.multiplier, res.guess);
+-          wp_state.UpdateErrors(p[x], x, y, channel.w);
++        // Once per row y (stack-local, never stored in wp_state): raw
++        // pointers for the interior loop below, where channel.w > 8 and
++        // 2 <= x < channel.w - 2, hence 0 < x && x + 1 < channel.w.
++        const weighted::State::RowPointers row_ptrs =
++            wp_state.MakeRowPointers(y, channel.w);
++        if (use_masked && use_ans_local) {
++          BitReader::LocalState br_local = br->SaveLocalState();
++          ANSSymbolReader::ANSLocalState ans_local =
++              reader->SaveANSLocalState();
++          StackProperties sprops{};
++          sprops[0] = properties[0];
++          sprops[1] = properties[1];
++          sprops[2] = properties[2];
++          sprops[9] = properties[9];
++          if (use_tight && tree_info.all_wp_only && tree_info.all_mult_one) {
++            for (size_t x = 2; x < channel.w - 2; x++) {
++              PredictionResult res =
++                  PredictTreeWPNEC_Masked<kMaskTight, /*kWpOnly=*/true,
++                                          /*kInterior=*/true>(
++                      &sprops, channel.w, p + x, onerow, x, y, tree_nodes,
++                      &wp_state, &row_ptrs);
++              uint64_t v = ANSSymbolReader::ReadHybridUintANSLocal<false>(
++                  res.context, br, &br_local, &ans_local);
++              p[x] = static_cast<pixel_type>(
++                  static_cast<pixel_type_w>(UnpackSigned(v)) + res.guess);
++              wp_state.UpdateErrors<true>(p[x], x, y, channel.w, &row_ptrs);
++            }
++          } else if (use_tight) {
++            for (size_t x = 2; x < channel.w - 2; x++) {
++              PredictionResult res =
++                  PredictTreeWPNEC_Masked<kMaskTight, /*kWpOnly=*/false,
++                                          /*kInterior=*/true>(
++                      &sprops, channel.w, p + x, onerow, x, y, tree_nodes,
++                      &wp_state, &row_ptrs);
++              uint64_t v = ANSSymbolReader::ReadHybridUintANSLocal<false>(
++                  res.context, br, &br_local, &ans_local);
++              p[x] = make_pixel(v, res.multiplier, res.guess);
++              wp_state.UpdateErrors<true>(p[x], x, y, channel.w, &row_ptrs);
++            }
++          } else if (tree_info.all_wp_only && tree_info.all_mult_one) {
++            for (size_t x = 2; x < channel.w - 2; x++) {
++              PredictionResult res =
++                  PredictTreeWPNEC_Masked<kMaskSuper, /*kWpOnly=*/true,
++                                          /*kInterior=*/true>(
++                      &sprops, channel.w, p + x, onerow, x, y, tree_nodes,
++                      &wp_state, &row_ptrs);
++              uint64_t v = ANSSymbolReader::ReadHybridUintANSLocal<false>(
++                  res.context, br, &br_local, &ans_local);
++              p[x] = static_cast<pixel_type>(
++                  static_cast<pixel_type_w>(UnpackSigned(v)) + res.guess);
++              wp_state.UpdateErrors<true>(p[x], x, y, channel.w, &row_ptrs);
++            }
++          } else {
++            for (size_t x = 2; x < channel.w - 2; x++) {
++              PredictionResult res =
++                  PredictTreeWPNEC_Masked<kMaskSuper, /*kWpOnly=*/false,
++                                          /*kInterior=*/true>(
++                      &sprops, channel.w, p + x, onerow, x, y, tree_nodes,
++                      &wp_state, &row_ptrs);
++              uint64_t v = ANSSymbolReader::ReadHybridUintANSLocal<false>(
++                  res.context, br, &br_local, &ans_local);
++              p[x] = make_pixel(v, res.multiplier, res.guess);
++              wp_state.UpdateErrors<true>(p[x], x, y, channel.w, &row_ptrs);
++            }
++          }
++          reader->RestoreANSLocalState(ans_local);
++          br->RestoreLocalState(br_local);
++          properties[9] = sprops[9];
++        } else if (use_masked) {
++          StackProperties sprops{};
++          sprops[0] = properties[0];
++          sprops[1] = properties[1];
++          sprops[2] = properties[2];
++          sprops[9] = properties[9];
++          for (size_t x = 2; x < channel.w - 2; x++) {
++            PredictionResult res =
++                PredictTreeWPNEC_Masked<kMaskSuper, /*kWpOnly=*/false,
++                                        /*kInterior=*/true>(
++                    &sprops, channel.w, p + x, onerow, x, y, tree_nodes,
++                    &wp_state, &row_ptrs);
++            uint64_t v = reader->ReadHybridUintClusteredInlined<uses_lz77>(
++                res.context, br);
++            p[x] = make_pixel(v, res.multiplier, res.guess);
++            wp_state.UpdateErrors<true>(p[x], x, y, channel.w, &row_ptrs);
++          }
++          properties[9] = sprops[9];
++        } else if (use_ans_local) {
++          BitReader::LocalState br_local = br->SaveLocalState();
++          ANSSymbolReader::ANSLocalState ans_local =
++              reader->SaveANSLocalState();
++          for (size_t x = 2; x < channel.w - 2; x++) {
++            PredictionResult res = PredictTreeWPNEC_Interior(
++                &properties, channel.w, p + x, onerow, x, y, tree_lookup,
++                references, &wp_state, &row_ptrs);
++            uint64_t v = ANSSymbolReader::ReadHybridUintANSLocal<false>(
++                res.context, br, &br_local, &ans_local);
++            p[x] = make_pixel(v, res.multiplier, res.guess);
++            wp_state.UpdateErrors<true>(p[x], x, y, channel.w, &row_ptrs);
++          }
++          reader->RestoreANSLocalState(ans_local);
++          br->RestoreLocalState(br_local);
++        } else {
++          for (size_t x = 2; x < channel.w - 2; x++) {
++            PredictionResult res = PredictTreeWPNEC_Interior(
++                &properties, channel.w, p + x, onerow, x, y, tree_lookup,
++                references, &wp_state, &row_ptrs);
++            uint64_t v = reader->ReadHybridUintClusteredInlined<uses_lz77>(
++                res.context, br);
++            p[x] = make_pixel(v, res.multiplier, res.guess);
++            wp_state.UpdateErrors<true>(p[x], x, y, channel.w, &row_ptrs);
++          }
+         }
+         for (size_t x = channel.w - 2; x < channel.w; x++) {
+           PredictionResult res =

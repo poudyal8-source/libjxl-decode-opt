@@ -10,7 +10,11 @@ for f in *.lean; do lean "$f" || exit 1; done
 
 Lean proves properties of the **mathematical integer models**, not C++ compiler/memory safety (which requires conformance tests + ASan/UBSan/fuzzing). Following an independent adversarial audit:
 
-### Non-trivial bounds proofs directly backing active patches
+### Non-trivial bounds & equivalence proofs directly backing active patches
+- **`S6Stack.lean`**:
+  - `stack_S6_composition` (12-conjunct composed theorem) & `lookup32_equiv`: proves unconditional mod-2³² 32-bit ANS state transition (`ansStep32_mod_eq`), `Lookup32` bit-unpacking without `bv_decide` (pure BitVec extensionality), non-tautological `oldClampedGrad = clampedGrad` equivalence, default-header WP predictions, interior pointer disjointness/bounds (`cur_prev_disjoint`), and uniform/lsb0 `HybridUintConfig` equivalence. Standard axioms only (`propext`, `Classical.choice`, `Quot.sound`).
+- **`LargeBlockZDC.lean`**:
+  - Proves `log2_covered_blocks ≤ 4` scaled `kZDC2D` bounds/equivalence (`nz' < 64`, `k' < 64`), grouped-index equivalence, single-store `row_nzeros` for `L = 0`, and `nzeros = 0` early-exit equivalence. Standard axioms only.
 - **`WeightedAverage.lean`**:
   - `renormSum_bounds`: proves `13 ≤ renormSum w0 w1 w2 w3 ≤ 31` for any 4 weights summing to `≥ 16` (justifies `divlookup19[wsum - 13]`).
   - `weight_sum_ge_16` & `weight_sum_lt_2_30`: proves `16 ≤ weight_sum < 2^30` for any 4 `ErrorWeight` values with `mw < 16` (justifies 32-bit `FloorLog2Nonzero<uint32_t>` and no `uint32_t` wrap).
