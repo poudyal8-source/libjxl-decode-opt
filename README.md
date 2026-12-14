@@ -32,17 +32,30 @@ Measured on Intel Xeon @ 2.20 GHz (4 vCPUs, AVX2, Ninja Release, interleaved pai
 
 > **Honest cross-architecture note**: On Broadwell Xeon 1T, `S4`'s `if (u_coeff != 0)` zero-skip branch in `DecodeACVarBlock` dipped M5a by `−2.94%` (branch mispredictions), whereas on Apple Silicon it gained `+8.94%` / `+9.22%` and on Xeon 8T M5b gained `+6.38%`. **`S3_plus_bitreader.patch`** is completely regression-free across both x86_64 and ARM64.
 
-### 2b. x86_64 Xeon 4-vCPU `S6` vs `S5` Frozen Interleaved A/B (`S6_full_stack.patch`)
-Measured on Intel Xeon @ 2.20 GHz (4 vCPUs, AVX2, Ninja Release, interleaved pairs; raw JSON in [`results/kaggle_s6_vs_s5.json`](results/kaggle_s6_vs_s5.json), 7/7 SHA256 gates verified on both x86_64 and ARM64):
+### 2b. x86_64 Xeon 4-vCPU Direct `S6` vs Pristine Upstream + Standard Corpus (`S6_full_stack.patch`)
+Measured on Intel Xeon @ 2.20 GHz (4 vCPUs, AVX2, Ninja Release, interleaved pairs; raw JSON in [`results/kaggle_std_corpus_s6.json`](results/kaggle_std_corpus_s6.json) and `S6 vs S5` in [`results/kaggle_s6_vs_s5.json`](results/kaggle_s6_vs_s5.json)):
 
-| Metric | Workload | Gain vs `S5` | Beats `δ`? |
-|---|---|---:|:---:|
-| **M1** | Lossless 1T (`4096²`, `-e 7`) | **+8.93%\*** | Yes |
-| **M2** | Lossless 8T (`4096²`, `-e 7`) | **+7.85%\*** | Yes |
-| **M3** | 4-image sequential 1T | **+8.87%\*** | Yes |
-| **M4** | 4-image concurrent 4P | **+9.88%\*** | Yes |
-| **M5a** | Lossy 1T (`4096²`) | **−0.01%** | No regression |
-| **M5b** | Lossy 8T (`4096²`) | **+0.09%** | No regression |
+- **Official [`libjxl/conformance`](https://github.com/libjxl/conformance) suite**: **40 / 40 bit-exact SHA256 PASS** (0 failures).
+- **Kodak 24-Image Standard Corpus** (`24 × 768×512`, 96/96 SHA256 PASS) & **1080p Screen-Content / UI / RGBA Alpha** (4/4 SHA256 PASS):
+
+| Corpus / Mode | Pristine Base | `S6` Patch | Gain (1T) | Beats `δ`? |
+|---|---:|---:|---:|:---:|
+| **Kodak 24 — Lossless (`-e 7 -d 0`)** | `1.84 MP/s` | **`2.21 MP/s`** | **+16.67%\*** | Yes |
+| **Kodak 24 — Lossless (`-e 9 -d 0`)** | `1.84 MP/s` | **`2.09 MP/s`** | **+11.80%\*** | Yes |
+| **Kodak 24 — Fast-lossless (`-e 1 -d 0`)** | `6.07 MP/s` | `6.07 MP/s` | −0.05% | Neutral |
+| **Kodak 24 — Lossy (`-e 7 -d 1.0`)** | `12.11 MP/s` | `12.10 MP/s` | −0.05% *(+0.22% 4T)* | Neutral |
+| **Screen-Content / UI / Alpha (`-e 7 -d 0`)** | `6.84 MP/s` | **`7.81 MP/s`** | **+12.42%\*** | Yes |
+
+- **Direct `S6` vs Pristine Upstream `00f73b0d` (4K Suite, 6/6 beat `δ`)**:
+
+| Metric | Workload | Pristine Base | `S6` Patch | Gain vs Pristine | Gain vs `S5` |
+|---|---|---:|---:|---:|---:|
+| **M1** | Lossless 1T (`4096²`, `-e 7`) | `7.192s` | **`5.686s`** | **+20.94%\*** | **+8.93%\*** |
+| **M2** | Lossless 8T (`4096²`, `-e 7`) | `2.935s` | **`2.382s`** | **+18.83%\*** | **+7.85%\*** |
+| **M3** | 4-image sequential 1T | `17.479s` | **`14.115s`** | **+19.24%\*** | **+8.87%\*** |
+| **M4** | 4-image concurrent 4P | `8.349s` | **`6.640s`** | **+20.47%\*** | **+9.88%\*** |
+| **M5a** | Lossy 1T (`4096²`) | `0.918s` | **`0.868s`** | **+5.45%\*** | −0.01% |
+| **M5b** | Lossy 8T (`4096²`) | `0.473s` | **`0.421s`** | **+10.95%\*** | +0.09% |
 
 ### 3. Effort-Level Sweep (`e1 / e3 / e5 / e7 / e9`, Apple Silicon, 1T, 10/10 SHA256 OK)
 Raw JSON in [`results/mac_effort_sweep.json`](results/mac_effort_sweep.json):
