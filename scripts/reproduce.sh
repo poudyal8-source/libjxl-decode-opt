@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PATCH="${1:-patches/S5_ans_local_tight.patch}"
+PATCH="${1:-patches/S6_full_stack.patch}"
 IMG="${2:-}"
 COMMIT="00f73b0d59f82622dfe21cc8937e132bc0165cba"
 WORKDIR="$(pwd)/repro_work"

@@ -1,6 +1,9 @@
 # libjxl-decode-opt
 
-Bit-exact lossless and lossy decoder optimizations for [`libjxl`](https://github.com/libjxl/libjxl) (targeted against commit `00f73b0d59f82622dfe21cc8937e132bc0165cba`), with progressive ablation patches (`S1`–`S6`), interleaved A/B benchmark data on both **x86_64 Xeon** and **Apple Silicon ARM64**, and supporting **Lean 4.36** bounds & equivalence proofs.
+> [!NOTE]
+> **Experimental LLM Hill-Climbing Exploration**: This repository is an exploratory experiment in automated LLM-driven optimization (parallel patch-generating subagents, Bayesian sequential benchmarking, adversarial LLM code/proof audits, and Lean 4.36 mathematical-model proofs) targeting [`libjxl`](https://github.com/libjxl/libjxl) commit `00f73b0d59f82622dfe21cc8937e132bc0165cba`. It is **not** an official `libjxl` release, not affiliated with the JPEG XL project, and not intended for production use without independent upstream review and continuous fuzzing.
+
+Bit-exact lossless and lossy decoder optimization patches (`S1`–`S6`), interleaved A/B benchmark data on **x86_64 Xeon** and **Apple Silicon ARM64**, and supporting **Lean 4.36** bounds & equivalence proofs.
 
 ## Summary of Results
 
@@ -88,12 +91,12 @@ Raw JSON in [`results/mac_effort_sweep.json`](results/mac_effort_sweep.json):
 
 ## Lean 4.36 Proofs (`lean/`)
 
-See [`lean/README.md`](lean/README.md) for an honest breakdown of which theorems are non-trivial bounds proofs (`WeightedAverage.lean`, `ZeroDensityContext.lean`, `ErrorWeight.lean`) vs. lightweight/auxiliary lemmas — zero `sorry`, zero `admit`, verified under Lean 4.36.0.
+See [`lean/README.md`](lean/README.md) for an honest breakdown of which theorems are non-trivial bounds/equivalence proofs (`S6Stack.lean`, `LargeBlockZDC.lean`, `WeightedAverage.lean`, `ZeroDensityContext.lean`, `ErrorWeight.lean`) vs. lightweight/auxiliary lemmas — zero `sorry`, zero `admit`, verified under Lean 4.36.0.
 
 ## Reproducing Locally
 
 ```bash
-./scripts/reproduce.sh patches/S5_ans_local_tight.patch /path/to/your_image.png
+./scripts/reproduce.sh patches/S6_full_stack.patch /path/to/your_image.png
 ```
 
 This clones `libjxl@00f73b0d`, builds pristine `base` and patched `patch` side by side, encodes lossless (`-e 7 -d 0`) and lossy (`-e 7 -d 1.0`), verifies bit-identical SHA256 decode output, and runs interleaved A/B timings.
